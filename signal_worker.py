@@ -68,8 +68,15 @@ def evaluate_signals(
     now: pd.Timestamp | None = None,
 ) -> list[dict[str, Any]]:
     now = now or pd.Timestamp.now(tz="Asia/Kolkata")
-    is_last_minute_5m = now.minute % 5 == 4
-    is_last_minute_3m = now.minute % 3 == 2
+    is_last_minute_5m = (
+        now.minute % 5 == 4
+        and now.second >= 30
+    )
+
+    is_last_minute_3m = (
+        now.minute % 3 == 2
+        and now.second >= 30
+    )
     events: list[dict[str, Any]] = []
 
     frames = (

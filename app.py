@@ -762,8 +762,8 @@ if selected_stock_df is not None:
 
 signal_events = []
 current_market_time = pd.Timestamp.now(tz="Asia/Kolkata")
-is_last_minute_5m = current_market_time.minute % 5 == 4
-is_last_minute_3m = current_market_time.minute % 3 == 2
+is_last_minute_5m = current_market_time.minute % 5 == 4 and current_market_time.second >= 30
+is_last_minute_3m = current_market_time.minute % 3 == 2 and current_market_time.second >= 30
 
 for symbol, timeframe, allowed, signal_data in (
     ("NIFTY", "5M", is_last_minute_5m, nifty),
