@@ -157,7 +157,7 @@ def send_telegram_chart(figure, caption, signal_key):
         )
 
     try:
-        image = figure.to_image(format="png", width=1400, height=800)
+        image = figure.to_image(format="png")
     except Exception as error:
         logger.error("Unable to render Telegram chart image: %s", type(error).__name__)
         return "Unable to render the chart image. Check the Kaleido installation."
@@ -1977,22 +1977,11 @@ for event in signal_events:
         if event["symbol"] == "NIFTY":
             telegram_figure = nifty_fig
         else:
-            bank_signal_data = (
-                banknifty_full.tail(75).copy()
-                if st.session_state.today_mode
-                else filter_day_data(banknifty_full, selected_date)
-            )
-            telegram_figure = build_five_minute_chart(
-                bank_signal_data,
-                banknifty_full,
-            )
+            telegram_figure = bank_fig
     elif event["symbol"] == "NIFTY":
         telegram_figure = nifty_3m_fig
     else:
-        telegram_figure = build_three_minute_chart(
-            banknifty_3m,
-            banknifty_full,
-        )
+        telegram_figure = bank_3m_fig
 
     if telegram_figure is None:
         continue
