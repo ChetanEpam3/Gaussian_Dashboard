@@ -120,6 +120,22 @@ def claim_telegram_signal(signal_key):
             return cursor.rowcount == 1
 
 
+def release_telegram_signal(signal_key):
+    database_path = os.getenv(
+        "TELEGRAM_STATE_DB",
+        os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            ".telegram_worker_state.sqlite3",
+        ),
+    )
+    with closing(sqlite3.connect(database_path, timeout=5)) as connection:
+        with connection:
+            connection.execute(
+                "DELETE FROM sent_signals WHERE signal_key = ?",
+                (signal_key,),
+            )
+
+
 def get_telegram_setting(name):
     value = os.getenv(name, "").strip()
     if value:
@@ -158,6 +174,7 @@ def send_telegram_chart(figure, caption, signal_key):
             timeout=20,
         )
     except requests.RequestException as error:
+        release_telegram_signal(signal_key)
         logger.error("Telegram image upload failed: %s", type(error).__name__)
         return "Telegram image upload failed. Check the connection and bot settings."
 
@@ -167,6 +184,7 @@ def send_telegram_chart(figure, caption, signal_key):
         result = {}
 
     if not response.ok or not isinstance(result, dict) or not result.get("ok"):
+        release_telegram_signal(signal_key)
         description = (
             result.get("description", "No error details were returned.")
             if isinstance(result, dict)
@@ -1928,15 +1946,69 @@ def build_three_minute_chart(data, pivot_source):
     )
 
 
-if not show_one_minute_chart or any(
-    event["timeframe"] == "3M" for event in signal_events
-):
+if selected_stock_df is None:
+    bank_3m_data = banknifty_3m
+    bank_3m_pivot_source = banknifty_full
+    bank_3m_title = "BANKNIFTY 3 MIN"
+else:
+    bank_3m_data = stock_3m
+    bank_3m_pivot_source = stock_full
+    bank_3m_title = f"{selected_stock} 3 MIN"
+
+needs_three_minute_chart = (
+    not show_one_minute_chart
+    or any(event["timeframe"] == "3M" for event in signal_events)
+)
+if needs_three_minute_chart:
     nifty_3m_fig = build_three_minute_chart(
         nifty_3m,
         nifty_full
     )
+    bank_3m_fig = build_three_minute_chart(
+        bank_3m_data,
+        bank_3m_pivot_source
+    )
 else:
     nifty_3m_fig = None
+    bank_3m_fig = None
+
+for event in signal_events:
+    if event["timeframe"] == "5M":
+        if event["symbol"] == "NIFTY":
+            telegram_figure = nifty_fig
+        else:
+            bank_signal_data = (
+                banknifty_full.tail(75).copy()
+                if st.session_state.today_mode
+                else filter_day_data(banknifty_full, selected_date)
+            )
+            telegram_figure = build_five_minute_chart(
+                bank_signal_data,
+                banknifty_full,
+            )
+    elif event["symbol"] == "NIFTY":
+        telegram_figure = nifty_3m_fig
+    else:
+        telegram_figure = build_three_minute_chart(
+            banknifty_3m,
+            banknifty_full,
+        )
+
+    if telegram_figure is None:
+        continue
+
+    telegram_error = send_telegram_chart(
+        telegram_figure,
+        event["signal"],
+        event["key"],
+    )
+    warning_key = f"{event['key']}:{telegram_error}"
+    if (
+        telegram_error
+        and st.session_state.get("last_telegram_warning_key") != warning_key
+    ):
+        st.warning(telegram_error)
+        st.session_state.last_telegram_warning_key = warning_key
 
 if not show_one_minute_chart:
     if nifty_3m_fig is None:
@@ -1950,18 +2022,6 @@ if not show_one_minute_chart:
             config={"displayModeBar": False}
         )
 
-    if selected_stock_df is None:
-        bank_3m_data = banknifty_3m
-        bank_3m_pivot_source = banknifty_full
-        bank_3m_title = "BANKNIFTY 3 MIN"
-    else:
-        bank_3m_data = stock_3m
-        bank_3m_pivot_source = stock_full
-
-    bank_3m_fig = build_three_minute_chart(
-        bank_3m_data,
-        bank_3m_pivot_source
-    )
     if bank_3m_fig is None:
         bank_chart_slot.info(
             f"No {bank_3m_title} data is available for this date."
