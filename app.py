@@ -160,10 +160,10 @@ def send_telegram_chart(figure, caption, signal_key):
         image = figure.to_image(format="png")
     except Exception as error:
         logger.exception("Unable to render Telegram chart image")
+        error_details = str(error).strip() or "No additional details were returned."
         return (
             "Unable to render the chart image "
-            f"({type(error).__name__}). Check the Streamlit logs; "
-            "Kaleido requires Chrome or Chromium on the deployment host."
+            f"({type(error).__name__}). Details: {error_details}"
         )
 
     if not claim_telegram_signal(signal_key):
