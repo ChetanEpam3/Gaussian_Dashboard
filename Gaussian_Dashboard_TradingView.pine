@@ -203,8 +203,10 @@ if pivotFilterOnThisChart
             array.push(pendingSellLevels, nextSupport)
             array.push(pendingSellAges, 0)
 
-float fastMa = maType == "EMA" ? ta.ema(close, maFastLength) : ta.sma(close, maFastLength)
-float slowMa = maType == "EMA" ? ta.ema(close, maSlowLength) : ta.sma(close, maSlowLength)
+int activeFastMaLength = timeframe.isminutes and timeframe.multiplier == 3 ? 15 : maFastLength
+int activeSlowMaLength = timeframe.isminutes and timeframe.multiplier == 3 ? 66 : maSlowLength
+float fastMa = maType == "EMA" ? ta.ema(close, activeFastMaLength) : ta.sma(close, activeFastMaLength)
+float slowMa = maType == "EMA" ? ta.ema(close, activeSlowMaLength) : ta.sma(close, activeSlowMaLength)
 
 float candleBody = math.abs(close - open)
 float candleRange = math.max(high - low, syminfo.mintick)
@@ -316,12 +318,13 @@ plotshape(showSignals and sellSignal, title="SELL", style=shape.triangledown, lo
 plotshape(showExitMarkers and sellSignal, title="Exit long (opposite sell)", style=shape.xcross, location=location.abovebar, color=color.orange, size=size.tiny, text="XL")
 plotshape(showExitMarkers and buySignal, title="Exit short (opposite buy)", style=shape.xcross, location=location.belowbar, color=color.aqua, size=size.tiny, text="XS")
 
-alertcondition(buySignal, "Gaussian Dashboard BUY", "Gaussian Dashboard BUY signal")
-alertcondition(sellSignal, "Gaussian Dashboard SELL", "Gaussian Dashboard SELL signal")
-alertcondition(showExitMarkers and sellSignal, "Exit long (opposite sell)", "Opposite SELL signal: possible long exit")
-alertcondition(showExitMarkers and buySignal, "Exit short (opposite buy)", "Opposite BUY signal: possible short exit")
-alertcondition(pivotReversal, "Pivot reversal candle", "Candle pattern near a previous-day pivot")
-alertcondition(gaussianReversal, "Gaussian reversal candle", "Candle pattern near the projected 5-minute Gaussian band")
+bool notificationTimeframeAllowed = timeframe.isminutes and (timeframe.multiplier == 3 or timeframe.multiplier == 5)
+alertcondition(notificationTimeframeAllowed and buySignal, "Gaussian Dashboard BUY", "Gaussian Dashboard BUY signal")
+alertcondition(notificationTimeframeAllowed and sellSignal, "Gaussian Dashboard SELL", "Gaussian Dashboard SELL signal")
+alertcondition(notificationTimeframeAllowed and showExitMarkers and sellSignal, "Exit long (opposite sell)", "Opposite SELL signal: possible long exit")
+alertcondition(notificationTimeframeAllowed and showExitMarkers and buySignal, "Exit short (opposite buy)", "Opposite BUY signal: possible short exit")
+alertcondition(notificationTimeframeAllowed and pivotReversal, "Pivot reversal candle", "Candle pattern near a previous-day pivot")
+alertcondition(notificationTimeframeAllowed and gaussianReversal, "Gaussian reversal candle", "Candle pattern near the projected 5-minute Gaussian band")
 
 var table status = table.new(position.top_right, 1, 1)
 if barstate.islast

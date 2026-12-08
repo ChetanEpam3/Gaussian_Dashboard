@@ -1,13 +1,13 @@
-import pandas as pd
+import numpy as np
 import talib
 
 
 def detect_candle_patterns(df):
 
-    o = df["Open"].values
-    h = df["High"].values
-    l = df["Low"].values
-    c = df["Close"].values
+    o = df["Open"].to_numpy(dtype=np.float64)
+    h = df["High"].to_numpy(dtype=np.float64)
+    l = df["Low"].to_numpy(dtype=np.float64)
+    c = df["Close"].to_numpy(dtype=np.float64)
 
     patterns = {
 

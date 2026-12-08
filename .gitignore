@@ -1,0 +1,2 @@
+.streamlit/secrets.toml
+.telegram_worker_state.sqlite3

@@ -5,3 +5,6 @@ plotly
 streamlit-autorefresh
 yfinance
 TA-Lib
+plyer
+requests
+kaleido

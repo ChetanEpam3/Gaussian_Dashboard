@@ -1,8 +1,14 @@
 import json
+import logging
+import os
+import sqlite3
+from contextlib import closing
 import streamlit as st
 import pandas as pd
 import plotly.graph_objects as go
+import requests
 import uuid
+from streamlit.errors import StreamlitSecretNotFoundError
 #import pandas_ta as ta
 from streamlit_autorefresh import st_autorefresh
 from scanner import load_indices
@@ -69,6 +75,116 @@ STOCK_LIST = [
     "TECHM.NS"
 ]
 
+logger = logging.getLogger(__name__)
+
+
+def send_windows_notification(message):
+    if os.name != "nt":
+        return
+
+    try:
+        import winsound
+        from plyer import notification
+
+        winsound.Beep(1500, 1500)
+        winsound.Beep(1500, 1500)
+        notification.notify(
+            title="🚨 Gaussian Signal",
+            message=message,
+            app_name="Gaussian Dashboard",
+            timeout=10,
+        )
+    except Exception:
+        logger.exception("Unable to send Windows notification")
+
+
+def claim_telegram_signal(signal_key):
+    database_path = os.getenv(
+        "TELEGRAM_STATE_DB",
+        os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            ".telegram_worker_state.sqlite3",
+        ),
+    )
+    os.makedirs(os.path.dirname(database_path) or ".", exist_ok=True)
+    with closing(sqlite3.connect(database_path, timeout=5)) as connection:
+        with connection:
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS sent_signals ("
+                "signal_key TEXT PRIMARY KEY, sent_at TEXT DEFAULT CURRENT_TIMESTAMP)"
+            )
+            cursor = connection.execute(
+                "INSERT OR IGNORE INTO sent_signals (signal_key) VALUES (?)",
+                (signal_key,),
+            )
+            return cursor.rowcount == 1
+
+
+def get_telegram_setting(name):
+    value = os.getenv(name, "").strip()
+    if value:
+        return value
+
+    try:
+        return str(st.secrets.get(name, "")).strip()
+    except StreamlitSecretNotFoundError:
+        return ""
+
+
+def send_telegram_chart(figure, caption, signal_key):
+    bot_token = get_telegram_setting("TELEGRAM_BOT_TOKEN")
+    chat_id = get_telegram_setting("TELEGRAM_CHAT_ID")
+    if not bot_token or not chat_id:
+        return (
+            "Configure TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in "
+            "PowerShell environment variables or Streamlit secrets."
+        )
+
+    try:
+        image = figure.to_image(format="png", width=1400, height=800)
+    except Exception as error:
+        logger.error("Unable to render Telegram chart image: %s", type(error).__name__)
+        return "Unable to render the chart image. Check the Kaleido installation."
+
+    if not claim_telegram_signal(signal_key):
+        return None
+
+    try:
+        response = requests.post(
+            f"https://api.telegram.org/bot{bot_token}/sendPhoto",
+            params={"chat_id": chat_id},
+            data={"caption": caption},
+            files={"photo": ("nifty_signal.png", image, "image/png")},
+            timeout=20,
+        )
+    except requests.RequestException as error:
+        logger.error("Telegram image upload failed: %s", type(error).__name__)
+        return "Telegram image upload failed. Check the connection and bot settings."
+
+    try:
+        result = response.json()
+    except requests.exceptions.JSONDecodeError:
+        result = {}
+
+    if not response.ok or not isinstance(result, dict) or not result.get("ok"):
+        description = (
+            result.get("description", "No error details were returned.")
+            if isinstance(result, dict)
+            else "Telegram returned an unreadable error response."
+        )
+        logger.error(
+            "Telegram rejected image upload (HTTP %s): %s",
+            response.status_code,
+            description,
+        )
+        return (
+            f"Telegram rejected the image upload (HTTP {response.status_code}): "
+            f"{description}"
+        )
+
+    return None
+
+
 def get_market_holidays(df):
 
     all_days = pd.date_range(
@@ -116,12 +232,12 @@ def prepare_three_minute_data(df):
     data = gaussian_channel(data)
     data = detect_candle_patterns(data)
 
-    data["EMA44"] = data["Close"].ewm(
-        span=44,
+    data["EMA15"] = data["Close"].ewm(
+        span=15,
         adjust=False
     ).mean()
-    data["EMA200"] = data["Close"].ewm(
-        span=200,
+    data["EMA66"] = data["Close"].ewm(
+        span=66,
         adjust=False
     ).mean()
 
@@ -167,9 +283,6 @@ st.markdown("""
 
 if "today_mode" not in st.session_state:
     st.session_state.today_mode = True
-
-if "last_signal" not in st.session_state:
-    st.session_state.last_signal = ""
 
 if st.session_state.today_mode:
 
@@ -257,7 +370,24 @@ with head7:
         label_visibility="collapsed"
     )
 
-import os
+def normalize_datetime_index(df):
+    df = df.copy()
+
+    if "Datetime" in df.columns:
+        df["Datetime"] = pd.to_datetime(df["Datetime"], errors="coerce")
+        df.set_index("Datetime", inplace=True)
+
+    index = pd.DatetimeIndex(pd.to_datetime(df.index, errors="coerce"))
+    if index.tz is not None:
+        index = index.tz_convert("Asia/Kolkata").tz_localize(None)
+    else:
+        index = index.tz_localize(None)
+
+    df.index = index
+    df = df.sort_index()
+    df = df[~df.index.duplicated(keep="last")]
+    return df
+
 
 def load_stock_from_folder(stock_symbol):
 
@@ -275,22 +405,7 @@ def load_stock_from_folder(stock_symbol):
     if not os.path.exists(csv_path):
         return None
 
-    df = pd.read_csv(csv_path)
-
-    df["Datetime"] = pd.to_datetime(
-        df["Datetime"]
-    )
-
-    df.set_index(
-        "Datetime",
-        inplace=True
-    )
-
-    df.index = pd.to_datetime(
-        df.index
-    ).tz_localize(None)
-
-    return df
+    return normalize_datetime_index(pd.read_csv(csv_path))
 
 if st.session_state.today_mode:
     data_period = "5d"
@@ -350,18 +465,7 @@ def load_index_from_folder(symbol):
     if not os.path.exists(csv_path):
         return None
 
-    df = pd.read_csv(csv_path)
-
-    df["Datetime"] = pd.to_datetime(df["Datetime"])
-
-    df.set_index(
-        "Datetime",
-        inplace=True
-    )
-
-    df.index = df.index.tz_localize(None)
-
-    return df
+    return normalize_datetime_index(pd.read_csv(csv_path))
 
 if st.session_state.today_mode:
 
@@ -385,15 +489,10 @@ else:
 
 
 
-nifty_1m.index = pd.to_datetime(
-    nifty_1m.index
-).tz_localize(None)
-
-banknifty_1m.index = pd.to_datetime(
-    banknifty_1m.index
-).tz_localize(None)
-nifty.index = pd.to_datetime(nifty.index).tz_localize(None)
-banknifty.index = pd.to_datetime(banknifty.index).tz_localize(None)
+nifty_1m = normalize_datetime_index(nifty_1m)
+banknifty_1m = normalize_datetime_index(banknifty_1m)
+nifty = normalize_datetime_index(nifty)
+banknifty = normalize_datetime_index(banknifty)
 if nifty is None:
     st.error("Nifty download failed")
     st.stop()
@@ -639,67 +738,41 @@ if selected_stock_df is not None:
         nifty_3m
     )
 
-latest_signal = ""
+signal_events = []
+current_market_time = pd.Timestamp.now(tz="Asia/Kolkata")
+is_last_minute_5m = current_market_time.minute % 5 == 4
+is_last_minute_3m = current_market_time.minute % 3 == 2
 
-# NIFTY 5m
-if nifty["BUY"].iloc[-1]:
-    latest_signal = "NIFTY 5M BUY"
-
-elif nifty["SELL"].iloc[-1]:
-    latest_signal = "NIFTY 5M SELL"
-
-# BANKNIFTY 5m
-elif banknifty["BUY"].iloc[-1]:
-    latest_signal = "BANKNIFTY 5M BUY"
-
-elif banknifty["SELL"].iloc[-1]:
-    latest_signal = "BANKNIFTY 5M SELL"
-
-# NIFTY 3m
-elif nifty_3m["BUY"].iloc[-1]:
-    latest_signal = "NIFTY 3M BUY"
-
-elif nifty_3m["SELL"].iloc[-1]:
-    latest_signal = "NIFTY 3M SELL"
-
-# BANKNIFTY 3m
-elif banknifty_3m["BUY"].iloc[-1]:
-    latest_signal = "BANKNIFTY 3M BUY"
-
-elif banknifty_3m["SELL"].iloc[-1]:
-    latest_signal = "BANKNIFTY 3M SELL"
-
-# NIFTY 1m
-elif nifty_1m["BUY"].iloc[-1]:
-    latest_signal = "NIFTY 1M BUY"
-
-elif nifty_1m["SELL"].iloc[-1]:
-    latest_signal = "NIFTY 1M SELL"
-
-# BANKNIFTY 1m
-elif banknifty_1m["BUY"].iloc[-1]:
-    latest_signal = "BANKNIFTY 1M BUY"
-
-elif banknifty_1m["SELL"].iloc[-1]:
-    latest_signal = "BANKNIFTY 1M SELL"
-
-
-
-
-if (
-    latest_signal
-    and
-    latest_signal != st.session_state.last_signal
+for symbol, timeframe, allowed, signal_data in (
+    ("NIFTY", "5M", is_last_minute_5m, nifty),
+    ("BANKNIFTY", "5M", is_last_minute_5m, banknifty),
+    ("NIFTY", "3M", is_last_minute_3m, nifty_3m),
+    ("BANKNIFTY", "3M", is_last_minute_3m, banknifty_3m),
 ):
+    if not allowed or signal_data.empty:
+        continue
 
+    for direction in ("BUY", "SELL"):
+        if bool(signal_data[direction].iloc[-1]):
+            signal = f"{symbol} {timeframe} {direction}"
+            signal_events.append({
+                "signal": signal,
+                "timeframe": timeframe,
+                "symbol": symbol,
+                "key": f"{signal}:{signal_data.index[-1].isoformat()}",
+            })
+
+if "notified_signal_keys" not in st.session_state:
+    st.session_state.notified_signal_keys = set()
+
+for event in signal_events:
+    if event["key"] in st.session_state.notified_signal_keys:
+        continue
+
+    st.session_state.notified_signal_keys.add(event["key"])
     st.session_state.sound_event_id = uuid.uuid4().hex
-
-    st.toast(
-        f"🔔 {latest_signal}",
-        icon="🚀"
-    )
-
-st.session_state.last_signal = latest_signal
+    st.toast(f"🔔 {event['signal']}", icon="🚀")
+    send_windows_notification(event["signal"])
 
 sound_event_id = st.session_state.get("sound_event_id", "")
 sound_event_id_json = json.dumps(sound_event_id)
@@ -1502,6 +1575,235 @@ def mark_gaussian_reversal_candles(
 
     return df
 
+PIVOT_COLORS = {
+    "PP": "yellow",
+    "R1": "red",
+    "R2": "darkred",
+    "R3": "darkred",
+    "S1": "green",
+    "S2": "darkgreen",
+    "S3": "darkgreen",
+}
+
+GAUSSIAN_LINES = [
+    ("GMA", "blue", None, None, "Gaussian"),
+    ("SMAX", "purple", None, None),
+    ("SMIN", "purple", None, None),
+]
+
+INTRADAY_BASE_LINES = [
+    ("GMA", "blue", None, None),
+    ("SMAX", "purple", None, None),
+    ("SMIN", "purple", None, None),
+    ("SMAX_5M", "white", 2, "dot"),
+    ("SMIN_5M", "white", 2, "dot"),
+]
+
+INTRADAY_LINES = INTRADAY_BASE_LINES + [
+    ("EMA44", "orange", 4, None, "EMA 44"),
+    ("EMA200", "cyan", 4, None, "EMA 200"),
+]
+
+THREE_MINUTE_LINES = INTRADAY_BASE_LINES + [
+    ("EMA15", "orange", 4, None, "EMA 15"),
+    ("EMA66", "cyan", 4, None, "EMA 66"),
+]
+
+
+def chart_pivots(pivot_source):
+    if st.session_state.today_mode:
+        return pivot_levels(pivot_source)
+    return pivot_levels(pivot_source, selected_date)
+
+
+def add_price_candles(fig, data, color="#00C853", opposite_color="#FF1744",
+                      width=1.5, showlegend=True, name=None):
+    fig.add_trace(go.Candlestick(
+        x=data.index,
+        open=data["Open"],
+        high=data["High"],
+        low=data["Low"],
+        close=data["Close"],
+        name=name,
+        increasing=dict(line=dict(color=color, width=width), fillcolor=color),
+        decreasing=dict(line=dict(color=opposite_color, width=width), fillcolor=opposite_color),
+        showlegend=showlegend,
+    ))
+
+
+def add_chart_lines(fig, data, line_specs, show_column_names=False):
+    for spec in line_specs:
+        column, color, width, dash = spec[:4]
+        name = spec[4] if len(spec) > 4 else None
+        if show_column_names:
+            name = column
+        line = {"color": color}
+        if width is not None:
+            line["width"] = width
+        if dash is not None:
+            line["dash"] = dash
+        fig.add_trace(go.Scatter(
+            x=data.index,
+            y=data[column],
+            name=name,
+            line=line,
+        ))
+
+
+def add_pivot_levels(fig, data, pivots, zero_range_fallback=False):
+    if pivots is None:
+        return
+
+    chart_high = data["High"].max()
+    chart_low = data["Low"].min()
+    buffer = (chart_high - chart_low) * 0.10
+    if zero_range_fallback and buffer == 0:
+        buffer = abs(chart_high) * 0.001
+    for level, name in zip(pivots, PIVOT_COLORS):
+        if chart_low - buffer <= level <= chart_high + buffer:
+            fig.add_hline(
+                y=level,
+                line_color=PIVOT_COLORS[name],
+                opacity=0.8,
+                annotation_text=name,
+                annotation_position="right",
+            )
+
+
+def add_signal_markers(fig, data, show_names=True):
+    buy_data = data[data["BUY"]]
+    sell_data = data[data["SELL"]]
+    fig.add_trace(go.Scatter(
+        x=buy_data.index,
+        y=buy_data["Low"] * 0.999,
+        mode="markers",
+        marker=dict(color="green", size=16, symbol="triangle-up"),
+        name="BUY" if show_names else None,
+    ))
+    fig.add_trace(go.Scatter(
+        x=sell_data.index,
+        y=sell_data["High"] * 1.001,
+        mode="markers",
+        marker=dict(color="red", size=16, symbol="triangle-down"),
+        name="SELL" if show_names else None,
+    ))
+
+
+def add_reversal_candles(fig, data):
+    for column, color in (
+        ("PIVOT_REVERSAL", "yellow"),
+        ("GAUSSIAN_REVERSAL", "deeppink"),
+    ):
+        pattern_data = data[data[column]]
+        if pattern_data.empty:
+            continue
+        add_price_candles(
+            fig,
+            pattern_data,
+            color=color,
+            opposite_color=color,
+            width=3,
+            showlegend=False,
+        )
+
+
+def build_five_minute_chart(data, pivot_source):
+    chart_data = data.copy()
+    fig = go.Figure()
+    add_price_candles(fig, chart_data, name="Price")
+    add_chart_lines(fig, chart_data, GAUSSIAN_LINES)
+    fig.update_yaxes(visible=False)
+
+    pivots = chart_pivots(pivot_source)
+    if pivots is not None:
+        chart_data = apply_pivot_filter(
+            chart_data,
+            all_pivots=list(pivots),
+            pivot_distance_pct=0.002,
+            wait_candles=4,
+        )
+
+    add_signal_markers(fig, chart_data, show_names=True)
+    add_pivot_levels(fig, chart_data, pivots)
+    fig.update_layout(
+        showlegend=False,
+        height=500,
+        bargap=0,
+        margin=dict(l=2, r=2, t=1, b=10),
+        xaxis_rangeslider_visible=False,
+    )
+    holiday_days = get_market_holidays(chart_data)
+    fig.update_xaxes(
+        rangebreaks=[
+            dict(bounds=["sat", "mon"]),
+            dict(values=holiday_days),
+            dict(bounds=[15.5, 9.25], pattern="hour"),
+        ],
+        showgrid=False,
+        tickformat="%H:%M",
+    )
+    return fig
+
+
+def build_intraday_chart(data, pivot_source, show_column_names=False,
+                         zero_range_pivot_fallback=False,
+                         line_specs=INTRADAY_LINES):
+    chart_data = data.copy()
+    fig = go.Figure()
+    add_price_candles(fig, chart_data)
+    add_chart_lines(
+        fig,
+        chart_data,
+        line_specs,
+        show_column_names=show_column_names,
+    )
+
+    pivots = chart_pivots(pivot_source)
+    if pivots is not None:
+        pivot_values = list(pivots)
+        chart_data = mark_pivot_reversal_candles(
+            chart_data,
+            pivot_values,
+            pivot_distance_pct=0.0005,
+        )
+        chart_data = mark_gaussian_reversal_candles(
+            chart_data,
+            distance_pct=0.0002,
+        )
+        add_reversal_candles(fig, chart_data)
+
+    add_pivot_levels(
+        fig,
+        chart_data,
+        pivots,
+        zero_range_fallback=zero_range_pivot_fallback,
+    )
+    add_signal_markers(fig, chart_data, show_names=False)
+
+    chart_high = chart_data["High"].max()
+    chart_low = chart_data["Low"].min()
+    buffer = (chart_high - chart_low) * 0.10
+    if buffer == 0:
+        buffer = abs(chart_high) * 0.001
+
+    start_x = (
+        chart_data.index[-60]
+        if len(chart_data) > 60
+        else chart_data.index[0]
+    )
+    end_x = chart_data.index[-1] + pd.Timedelta(minutes=10)
+    fig.update_layout(
+        showlegend=False,
+        height=750,
+        bargap=0,
+        margin=dict(l=2, r=2, t=1, b=5),
+        xaxis_rangeslider_visible=True,
+    )
+    fig.update_xaxes(range=[start_x, end_x])
+    fig.update_yaxes(range=[chart_low - buffer, chart_high + buffer])
+    return fig
+
+
 if nifty.empty:
 
     st.warning(
@@ -1510,435 +1812,22 @@ if nifty.empty:
     st.stop()
 
 nifty = nifty.tail(75).copy()
-nifty_fig = go.Figure()
+nifty_fig = build_five_minute_chart(nifty, nifty_full)
 
-nifty_fig.add_trace(
-    go.Candlestick(
-        x=nifty.index,
-        open=nifty["Open"],
-        high=nifty["High"],
-        low=nifty["Low"],
-        close=nifty["Close"],
-        name="Price",
-
-        increasing=dict(
-            line=dict(
-                color="#00C853",
-                width=1.5
-            ),
-            fillcolor="#00C853"
-        ),
-
-        decreasing=dict(
-            line=dict(
-                color="#FF1744",
-                width=1.5
-            ),
-            fillcolor="#FF1744"
-        )
-    )
-)
-
-nifty_fig.add_trace(
-    go.Scatter(
-        x=nifty.index,
-        y=nifty["GMA"],
-        name="Gaussian",
-        line=dict(color="blue")
-    )
-)
-
-nifty_fig.add_trace(
-    go.Scatter(
-        x=nifty.index,
-        y=nifty["SMAX"],
-        line=dict(color="purple")
-    )
-)
-
-nifty_fig.update_yaxes(
-    visible=False
-)
-
-nifty_fig.add_trace(
-    go.Scatter(
-        x=nifty.index,
-        y=nifty["SMIN"],
-        line=dict(color="purple")
-    )
-)
-
-# 1 Min SMAX on 5 Min Chart
-# nifty_fig.add_trace(
-#     go.Scatter(
-#         x=nifty.index,
-#         y=nifty["SMAX_1M"],
-#         line=dict(
-#             color="white",
-#             width=2,
-#             dash="dot"
-#         )
-#     )
-# )
-
-# 1 Min SMIN on 5 Min Chart
-# nifty_fig.add_trace(
-#     go.Scatter(
-#         x=nifty.index,
-#         y=nifty["SMIN_1M"],
-#         line=dict(
-#             color="white",
-#             width=2,
-#             dash="dot"
-#         )
-#     )
-# )
-
-if st.session_state.today_mode:
-
-    pivots = pivot_levels(nifty_full)
-
-else:
-
-    pivots = pivot_levels(
-        nifty_full,
-        selected_date
-    )
-
-if pivots is not None:
-
-    pp,r1,r2,r3,s1,s2,s3 = pivots
-    nifty = apply_pivot_filter(
-        nifty,
-        all_pivots=[
-            pp,
-            r1,
-            r2,
-            r3,
-            s1,
-            s2,
-            s3
-        ],
-        pivot_distance_pct=0.002,
-        wait_candles=4
-    )
-
-
-buy_df = nifty[nifty["BUY"]]
-sell_df = nifty[nifty["SELL"]]
-
-nifty_fig.add_trace(
-    go.Scatter(
-        x=buy_df.index,
-        y=buy_df["Low"]* 0.999,
-        mode="markers",
-        marker=dict(
-            color="green",
-            size=16,
-            symbol="triangle-up"
-        ),
-        name="BUY"
-    )
-)
-
-
-nifty_fig.add_trace(
-    go.Scatter(
-        x=sell_df.index,
-        y=sell_df["High"] * 1.001,
-        mode="markers",
-        marker=dict(
-            color="red",
-            size=16,
-            symbol="triangle-down"
-        ),
-        name="SELL"
-    )
-)
-
-
-pivot_levels_to_show = [
-    (pp,"PP"),
-    (r1,"R1"),
-    (r2,"R2"),
-    (r3,"R3"),
-    (s1,"S1"),
-    (s2,"S2"),
-    (s3,"S3")
-]
-
-chart_high = nifty["High"].max()
-chart_low  = nifty["Low"].min()
-
-buffer = (chart_high - chart_low) * 0.10
-
-pivot_colors = {
-    "PP": "yellow",
-    "R1": "red",
-    "R2": "darkred",
-    "R3": "darkred",
-    "S1": "green",
-    "S2": "darkgreen",
-    "S3": "darkgreen"
-}
-
-for level,name in pivot_levels_to_show:
-
-    if chart_low - buffer <= level <= chart_high + buffer:
-
-        nifty_fig.add_hline(
-            y=level,
-            line_color=pivot_colors[name],
-            opacity=0.8,
-            annotation_text=name,
-            annotation_position="right"
-        )
-
-nifty_fig.update_layout(
-    showlegend=False,
-    height=500,
-    bargap=0,
-    margin=dict(
-        l=2,
-        r=2,
-        t=1,
-        b=10
-    ),
-    xaxis_rangeslider_visible=False
-)
-
-holiday_days = get_market_holidays(nifty)
-
-nifty_fig.update_xaxes(
-    rangebreaks=[
-        dict(bounds=["sat", "mon"]),
-        dict(values=holiday_days),
-        dict(bounds=[15.5, 9.25], pattern="hour")
-    ],
-    showgrid=False,
-    tickformat="%H:%M"
-)
 banknifty = banknifty.tail(75).copy()
 
 if (
     not st.session_state.today_mode
     and selected_stock_df is not None
 ):
-
     banknifty = stock_5m.copy()
 
-bank_fig = go.Figure()
-
-bank_fig.add_trace(
-    go.Candlestick(
-        x=banknifty.index,
-        open=banknifty["Open"],
-        high=banknifty["High"],
-        low=banknifty["Low"],
-        close=banknifty["Close"],
-        name="Price",
-
-        increasing=dict(
-            line=dict(
-                color="#00C853",
-                width=1.5
-            ),
-            fillcolor="#00C853"
-        ),
-
-        decreasing=dict(
-            line=dict(
-                color="#FF1744",
-                width=1.5
-            ),
-            fillcolor="#FF1744"
-        )
-    )
-)
-
-bank_fig.add_trace(
-    go.Scatter(
-        x=banknifty.index,
-        y=banknifty["GMA"],
-        name="Gaussian",
-        line=dict(color="blue")
-    )
-)
-
-bank_fig.add_trace(
-    go.Scatter(
-        x=banknifty.index,
-        y=banknifty["SMAX"],
-        line=dict(color="purple")
-    )
-)
-
-bank_fig.add_trace(
-    go.Scatter(
-        x=banknifty.index,
-        y=banknifty["SMIN"],
-        line=dict(color="purple")
-    )
-)
-
-# 1 Min SMAX
-# bank_fig.add_trace(
-#     go.Scatter(
-#         x=banknifty.index,
-#         y=banknifty["SMAX_1M"],
-#         line=dict(
-#             color="white",
-#             width=2,
-#             dash="dot"
-#         )
-#     )
-# )
-
-# 1 Min SMIN
-# bank_fig.add_trace(
-#     go.Scatter(
-#         x=banknifty.index,
-#         y=banknifty["SMIN_1M"],
-#         line=dict(
-#             color="white",
-#             width=2,
-#             dash="dot"
-#         )
-#     )
-# )
-
-bank_fig.update_yaxes(
-    visible=False
-)
-
-
-pivot_source = (
+bank_pivot_source = (
     stock_full
     if selected_stock_df is not None
     else banknifty_full
 )
-
-if st.session_state.today_mode:
-
-    pivots = pivot_levels(pivot_source)
-
-else:
-
-    pivots = pivot_levels(
-        pivot_source,
-        selected_date
-    )
-
-if pivots is not None:
-
-    pp,r1,r2,r3,s1,s2,s3 = pivots
-    banknifty = apply_pivot_filter(
-        banknifty,
-        all_pivots=[
-            pp,
-            r1,
-            r2,
-            r3,
-            s1,
-            s2,
-            s3
-        ],
-        pivot_distance_pct=0.002,
-        wait_candles=4
-    )
-
-buy_df = banknifty[banknifty["BUY"]]
-sell_df = banknifty[banknifty["SELL"]]
-
-bank_fig.add_trace(
-    go.Scatter(
-        x=buy_df.index,
-        y=buy_df["Low"]* 0.999,
-        mode="markers",
-        marker=dict(
-            color="green",
-            size=16,
-            symbol="triangle-up"
-        ),
-        name="BUY"
-    )
-)
-
-bank_fig.add_trace(
-    go.Scatter(
-        x=sell_df.index,
-        y=sell_df["High"]* 1.001,
-        mode="markers",
-        marker=dict(
-            color="red",
-            size=16,
-            symbol="triangle-down"
-        ),
-        name="SELL"
-    )
-)
-
-pivot_levels_to_show = [
-    (pp,"PP"),
-    (r1,"R1"),
-    (r2,"R2"),
-    (r3,"R3"),
-    (s1,"S1"),
-    (s2,"S2"),
-    (s3,"S3")
-]
-
-chart_high = banknifty["High"].max()
-chart_low  = banknifty["Low"].min()
-
-buffer = (chart_high - chart_low) * 0.10
-
-pivot_colors = {
-    "PP": "yellow",
-    "R1": "red",
-    "R2": "darkred",
-    "R3": "darkred",
-    "S1": "green",
-    "S2": "darkgreen",
-    "S3": "darkgreen"
-}
-
-for level,name in pivot_levels_to_show:
-
-    if chart_low - buffer <= level <= chart_high + buffer:
-
-        bank_fig.add_hline(
-            y=level,
-            line_color=pivot_colors[name],
-            opacity=0.8,
-            annotation_text=name,
-            annotation_position="right"
-        )
-
-bank_fig.update_layout(
-    showlegend=False,
-    height=500,
-    bargap=0,
-    margin=dict(
-        l=2,
-        r=2,
-        t=1,
-        b=10
-    ),
-    xaxis_rangeslider_visible=False
-)
-
-holiday_days = get_market_holidays(banknifty)
-
-bank_fig.update_xaxes(
-    rangebreaks=[
-        dict(bounds=["sat", "mon"]),
-        dict(values=holiday_days),
-        dict(bounds=[15.5, 9.25], pattern="hour")
-    ],
-    showgrid=False,
-    tickformat="%H:%M"
-)
+bank_fig = build_five_minute_chart(banknifty, bank_pivot_source)
 
 col3, col4 = st.columns(2)
 
@@ -1987,811 +1876,69 @@ with col2:
     bank_5m_chart_slot = st.empty()
 
 with col3:
-
     if st.session_state.today_mode:
-
         today_date = pd.Timestamp.today().date()
-
-        nifty_1m = nifty_1m[
-            nifty_1m.index.date == today_date
-        ].copy()
-
+        nifty_1m = nifty_1m[nifty_1m.index.date == today_date].copy()
     else:
+        nifty_1m = filter_day_data(nifty_1m, selected_date)
 
-        nifty_1m = filter_day_data(
-            nifty_1m,
-            selected_date
-        )
-
-        nifty_1m = filter_day_data(
-            nifty_1m,
-            selected_date
-        )
-
-    nifty_1m_fig = go.Figure()
-
-    nifty_1m_fig.add_trace(
-        go.Candlestick(
-            x=nifty_1m.index,
-            open=nifty_1m["Open"],
-            high=nifty_1m["High"],
-            low=nifty_1m["Low"],
-            close=nifty_1m["Close"],
-            increasing=dict(
-                line=dict(color="#00C853", width=1.5),
-                fillcolor="#00C853"
-            ),
-            decreasing=dict(
-                line=dict(color="#FF1744", width=1.5),
-                fillcolor="#FF1744"
-            )
-        )
-    )
-
-
-    nifty_1m_fig.add_trace(
-        go.Scatter(
-            x=nifty_1m.index,
-            y=nifty_1m["GMA"],
-            line=dict(color="blue")
-        )
-    )
-
-    nifty_1m_fig.add_trace(
-        go.Scatter(
-            x=nifty_1m.index,
-            y=nifty_1m["SMAX"],
-            line=dict(color="purple")
-        )
-    )
-
-    nifty_1m_fig.add_trace(
-        go.Scatter(
-            x=nifty_1m.index,
-            y=nifty_1m["SMIN"],
-            line=dict(color="purple")
-        )
-    )
-
-    # 5 Min SMAX projected smoothly
-    nifty_1m_fig.add_trace(
-        go.Scatter(
-            x=nifty_1m.index,
-            y=nifty_1m["SMAX_5M"],
-            line=dict(
-                color="white",
-                width=2,
-                dash="dot"
-            )
-        )
-    )
-
-    # 5 Min SMIN projected smoothly
-    nifty_1m_fig.add_trace(
-        go.Scatter(
-            x=nifty_1m.index,
-            y=nifty_1m["SMIN_5M"],
-            line=dict(
-                color="white",
-                width=2,
-                dash="dot"
-            )
-        )
-    )
-
-    # EMA 44
-    nifty_1m_fig.add_trace(
-        go.Scatter(
-            x=nifty_1m.index,
-            y=nifty_1m["EMA44"],
-            name="EMA 44",
-            line=dict(
-                color="orange",
-                width=4
-            )
-        )
-    )
-
-    # EMA 200
-    nifty_1m_fig.add_trace(
-        go.Scatter(
-            x=nifty_1m.index,
-            y=nifty_1m["EMA200"],
-            name="EMA 200",
-            line=dict(
-                color="cyan",
-                width=4
-            )
-        )
-    )
-
-
-    buy_df = nifty_1m[nifty_1m["BUY"]]
-    sell_df = nifty_1m[nifty_1m["SELL"]]
-
-
-    if st.session_state.today_mode:
-
-        pivots_1m = pivot_levels(nifty_full)
-
-    else:
-
-        pivots_1m = pivot_levels(
-            nifty_full,
-            selected_date
-        )
-
-    if pivots_1m is not None:
-
-        pp,r1,r2,r3,s1,s2,s3 = pivots_1m
-
-        nifty_1m = mark_pivot_reversal_candles(
-                    nifty_1m,
-                    [
-                        pp,
-                        r1,
-                        r2,
-                        r3,
-                        s1,
-                        s2,
-                        s3
-                    ],
-                    pivot_distance_pct=0.0005
-                )
-
-        nifty_1m = mark_gaussian_reversal_candles(
-            nifty_1m,
-            distance_pct=0.0002
-        )
-
-        pivot_pattern_df = nifty_1m[
-                nifty_1m["PIVOT_REVERSAL"]
-            ]
-
-        gaussian_pattern_df = nifty_1m[
-            nifty_1m["GAUSSIAN_REVERSAL"]
-        ]
-
-        if not pivot_pattern_df.empty:
-
-            nifty_1m_fig.add_trace(
-                go.Candlestick(
-                    x=pivot_pattern_df.index,
-                    open=pivot_pattern_df["Open"],
-                    high=pivot_pattern_df["High"],
-                    low=pivot_pattern_df["Low"],
-                    close=pivot_pattern_df["Close"],
-                    increasing=dict(
-                        line=dict(color="yellow", width=3),
-                        fillcolor="yellow"
-                    ),
-                    decreasing=dict(
-                        line=dict(color="yellow", width=3),
-                        fillcolor="yellow"
-                    ),
-                    showlegend=False
-                )
-            )
-
-        if not gaussian_pattern_df.empty:
-
-            nifty_1m_fig.add_trace(
-                    go.Candlestick(
-                        x=gaussian_pattern_df.index,
-                        open=gaussian_pattern_df["Open"],
-                        high=gaussian_pattern_df["High"],
-                        low=gaussian_pattern_df["Low"],
-                        close=gaussian_pattern_df["Close"],
-                        increasing=dict(
-                            line=dict(color="deeppink", width=3),
-                            fillcolor="deeppink"
-                        ),
-                        decreasing=dict(
-                            line=dict(color="deeppink", width=3),
-                            fillcolor="deeppink"
-                        ),
-                        showlegend=False
-                    )
-                )
-
-        pivot_levels_to_show = [
-            (pp,"PP"),
-            (r1,"R1"),
-            (r2,"R2"),
-            (r3,"R3"),
-            (s1,"S1"),
-            (s2,"S2"),
-            (s3,"S3")
-        ]
-
-        chart_high = nifty_1m["High"].max()
-        chart_low = nifty_1m["Low"].min()
-
-        buffer = (chart_high - chart_low) * 0.10
-
-        y_min = chart_low - buffer
-        y_max = chart_high + buffer
-
-        pivot_colors = {
-            "PP": "yellow",
-            "R1": "red",
-            "R2": "darkred",
-            "R3": "darkred",
-            "S1": "green",
-            "S2": "darkgreen",
-            "S3": "darkgreen"
-        }
-
-        for level,name in pivot_levels_to_show:
-
-            if chart_low - buffer <= level <= chart_high + buffer:
-
-                nifty_1m_fig.add_hline(
-                    y=level,
-                    line_color=pivot_colors[name],
-                    opacity=0.8,
-                    annotation_text=name,
-                    annotation_position="right"
-                )
-
-    nifty_1m_fig.add_trace(
-        go.Scatter(
-            x=buy_df.index,
-            y=buy_df["Low"] * 0.999,
-            mode="markers",
-            marker=dict(
-                color="green",
-                size=16,
-                symbol="triangle-up"
-            )
-        )
-    )
-
-    nifty_1m_fig.add_trace(
-        go.Scatter(
-            x=sell_df.index,
-            y=sell_df["High"] * 1.001,
-            mode="markers",
-            marker=dict(
-                color="red",
-                size=16,
-                symbol="triangle-down"
-            )
-        )
-    )
-
-    initial_bars = 60
-
-    if len(nifty_1m) > initial_bars:
-
-        start_x = nifty_1m.index[-initial_bars]
-
-        end_x = (
-            nifty_1m.index[-1]
-            + pd.Timedelta(minutes=10)
-        )
-
-    else:
-
-        start_x = nifty_1m.index[0]
-
-        end_x = (
-            nifty_1m.index[-1]
-            + pd.Timedelta(minutes=10)
-        )
-
-    nifty_1m_fig.update_layout(
-        showlegend=False,
-        height=750,
-        bargap=0,
-        margin=dict(
-            l=2,
-            r=2,
-            t=1,
-            b=5
-        ),
-        xaxis_rangeslider_visible=True
-    )
-
-    nifty_1m_fig.update_xaxes(
-        range=[start_x, end_x]
-    )
-
-    nifty_1m_fig.update_yaxes(
-        range=[y_min, y_max]
-    )
+    nifty_1m_fig = build_intraday_chart(nifty_1m, nifty_full)
 
 with col4:
-
     if (
         not st.session_state.today_mode
         and selected_stock_df is not None
     ):
-
         banknifty_1m = stock_1m.copy()
 
     if st.session_state.today_mode:
-
         today_date = pd.Timestamp.today().date()
-
         banknifty_1m = banknifty_1m[
             banknifty_1m.index.date == today_date
         ].copy()
-
     else:
+        banknifty_1m = filter_day_data(banknifty_1m, selected_date)
 
-        banknifty_1m = filter_day_data(
-            banknifty_1m,
-            selected_date
-        )
-
-    bank_1m_fig = go.Figure()
-
-    bank_1m_fig.add_trace(
-        go.Candlestick(
-            x=banknifty_1m.index,
-            open=banknifty_1m["Open"],
-            high=banknifty_1m["High"],
-            low=banknifty_1m["Low"],
-            close=banknifty_1m["Close"],
-            increasing=dict(
-                line=dict(color="#00C853", width=1.5),
-                fillcolor="#00C853"
-            ),
-            decreasing=dict(
-                line=dict(color="#FF1744", width=1.5),
-                fillcolor="#FF1744"
-            )
-        )
-    )
-
-    bank_1m_fig.add_trace(
-        go.Scatter(
-            x=banknifty_1m.index,
-            y=banknifty_1m["GMA"],
-            line=dict(color="blue")
-        )
-    )
-
-    bank_1m_fig.add_trace(
-        go.Scatter(
-            x=banknifty_1m.index,
-            y=banknifty_1m["SMAX"],
-            line=dict(color="purple")
-        )
-    )
-
-    bank_1m_fig.add_trace(
-        go.Scatter(
-            x=banknifty_1m.index,
-            y=banknifty_1m["SMIN"],
-            line=dict(color="purple")
-        )
-    )
-
-    # 5 Min SMAX
-    bank_1m_fig.add_trace(
-        go.Scatter(
-            x=banknifty_1m.index,
-            y=banknifty_1m["SMAX_5M"],
-            line=dict(
-                color="white",
-                width=2,
-                dash="dot"
-            )
-        )
-    )
-
-    # 5 Min SMIN
-    bank_1m_fig.add_trace(
-        go.Scatter(
-            x=banknifty_1m.index,
-            y=banknifty_1m["SMIN_5M"],
-            line=dict(
-                color="white",
-                width=2,
-                dash="dot"
-            )
-        )
-    )
-
-    # EMA 44
-    bank_1m_fig.add_trace(
-        go.Scatter(
-            x=banknifty_1m.index,
-            y=banknifty_1m["EMA44"],
-            name="EMA 44",
-            line=dict(
-                color="orange",
-                width=4
-            )
-        )
-    )
-
-    # EMA 200
-    bank_1m_fig.add_trace(
-        go.Scatter(
-            x=banknifty_1m.index,
-            y=banknifty_1m["EMA200"],
-            name="EMA 200",
-            line=dict(
-                color="cyan",
-                width=4
-            )
-        )
-    )
-
-    buy_df = banknifty_1m[banknifty_1m["BUY"]]
-    sell_df = banknifty_1m[banknifty_1m["SELL"]]
-
-
-    pivot_source = (
+    bank_1m_pivot_source = (
         stock_full
         if selected_stock_df is not None
         else banknifty_full
     )
-
-    if st.session_state.today_mode:
-
-        pivots_1m = pivot_levels(pivot_source)
-
-    else:
-
-        pivots_1m = pivot_levels(
-            pivot_source,
-            selected_date
-        )
-
-    if pivots_1m is not None:
-
-        pp,r1,r2,r3,s1,s2,s3 = pivots_1m
-
-        banknifty_1m = mark_pivot_reversal_candles(
-            banknifty_1m,
-            [
-                pp,r1,r2,r3,s1,s2,s3
-            ],
-            pivot_distance_pct=0.0005
-        )
-
-        banknifty_1m = mark_gaussian_reversal_candles(
-            banknifty_1m,
-            distance_pct=0.0002
-        )
-
-        pivot_pattern_df = banknifty_1m[
-            banknifty_1m["PIVOT_REVERSAL"]
-        ]
-
-        gaussian_pattern_df = banknifty_1m[
-            banknifty_1m["GAUSSIAN_REVERSAL"]
-        ]
-
-        if not pivot_pattern_df.empty:
-
-            bank_1m_fig.add_trace(
-                go.Candlestick(
-                    x=pivot_pattern_df.index,
-                    open=pivot_pattern_df["Open"],
-                    high=pivot_pattern_df["High"],
-                    low=pivot_pattern_df["Low"],
-                    close=pivot_pattern_df["Close"],
-                    increasing=dict(
-                        line=dict(color="yellow", width=3),
-                        fillcolor="yellow"
-                    ),
-                    decreasing=dict(
-                        line=dict(color="yellow", width=3),
-                        fillcolor="yellow"
-                    ),
-                    showlegend=False
-                )
-            )
-
-        if not gaussian_pattern_df.empty:
-
-            bank_1m_fig.add_trace(
-                go.Candlestick(
-                    x=gaussian_pattern_df.index,
-                    open=gaussian_pattern_df["Open"],
-                    high=gaussian_pattern_df["High"],
-                    low=gaussian_pattern_df["Low"],
-                    close=gaussian_pattern_df["Close"],
-                    increasing=dict(
-                        line=dict(color="deeppink", width=3),
-                        fillcolor="deeppink"
-                    ),
-                    decreasing=dict(
-                        line=dict(color="deeppink", width=3),
-                        fillcolor="deeppink"
-                    ),
-                    showlegend=False
-                )
-            )
-
-        pivot_levels_to_show = [
-            (pp,"PP"),
-            (r1,"R1"),
-            (r2,"R2"),
-            (r3,"R3"),
-            (s1,"S1"),
-            (s2,"S2"),
-            (s3,"S3")
-        ]
-
-        chart_high = banknifty_1m["High"].max()
-        chart_low = banknifty_1m["Low"].min()
-
-        buffer = (chart_high - chart_low) * 0.10
-
-        y_min = chart_low - buffer
-        y_max = chart_high + buffer
-
-        pivot_colors = {
-            "PP": "yellow",
-            "R1": "red",
-            "R2": "darkred",
-            "R3": "darkred",
-            "S1": "green",
-            "S2": "darkgreen",
-            "S3": "darkgreen"
-        }
-
-        for level,name in pivot_levels_to_show:
-
-            if chart_low - buffer <= level <= chart_high + buffer:
-
-                bank_1m_fig.add_hline(
-                    y=level,
-                    line_color=pivot_colors[name],
-                    opacity=0.8,
-                    annotation_text=name,
-                    annotation_position="right"
-                )
-
-    bank_1m_fig.add_trace(
-        go.Scatter(
-            x=buy_df.index,
-            y=buy_df["Low"] * 0.999,
-            mode="markers",
-            marker=dict(
-                color="green",
-                size=16,
-                symbol="triangle-up"
-            )
-        )
-    )
-
-    bank_1m_fig.add_trace(
-        go.Scatter(
-            x=sell_df.index,
-            y=sell_df["High"] * 1.001,
-            mode="markers",
-            marker=dict(
-                color="red",
-                size=16,
-                symbol="triangle-down"
-            )
-        )
-    )
-
-    initial_bars = 60
-
-    if len(banknifty_1m) > initial_bars:
-
-        start_x = banknifty_1m.index[-initial_bars]
-
-        end_x = (
-            banknifty_1m.index[-1]
-            + pd.Timedelta(minutes=10)
-        )
-
-    else:
-
-        start_x = banknifty_1m.index[0]
-
-        end_x = (
-            banknifty_1m.index[-1]
-            + pd.Timedelta(minutes=10)
-        )
-
-    bank_1m_fig.update_layout(
-        showlegend=False,
-        height=750,
-        bargap=0,
-        margin=dict(
-            l=2,
-            r=2,
-            t=1,
-            b=5
-        ),
-        xaxis_rangeslider_visible=True
-    )
-
-    bank_1m_fig.update_xaxes(
-        range=[start_x, end_x]
-    )
-
-    bank_1m_fig.update_yaxes(
-        range=[y_min, y_max]
+    bank_1m_fig = build_intraday_chart(
+        banknifty_1m,
+        bank_1m_pivot_source,
     )
 
 def build_three_minute_chart(data, pivot_source):
     if st.session_state.today_mode:
         today_date = pd.Timestamp.today().date()
         chart_data = data[data.index.date == today_date].copy()
-        pivots = pivot_levels(pivot_source)
     else:
         chart_data = filter_day_data(data, selected_date).copy()
-        pivots = pivot_levels(pivot_source, selected_date)
 
     if chart_data.empty:
         return None
 
-    fig = go.Figure()
-
-    fig.add_trace(
-        go.Candlestick(
-            x=chart_data.index,
-            open=chart_data["Open"],
-            high=chart_data["High"],
-            low=chart_data["Low"],
-            close=chart_data["Close"],
-            increasing=dict(
-                line=dict(color="#00C853", width=1.5),
-                fillcolor="#00C853"
-            ),
-            decreasing=dict(
-                line=dict(color="#FF1744", width=1.5),
-                fillcolor="#FF1744"
-            )
-        )
+    return build_intraday_chart(
+        chart_data,
+        pivot_source,
+        show_column_names=True,
+        zero_range_pivot_fallback=True,
+        line_specs=THREE_MINUTE_LINES,
     )
 
-    for column, color, width, dash in [
-        ("GMA", "blue", None, None),
-        ("SMAX", "purple", None, None),
-        ("SMIN", "purple", None, None),
-        ("SMAX_5M", "white", 2, "dot"),
-        ("SMIN_5M", "white", 2, "dot"),
-        ("EMA44", "orange", 4, None),
-        ("EMA200", "cyan", 4, None),
-    ]:
-        line = {"color": color}
-        if width is not None:
-            line["width"] = width
-        if dash is not None:
-            line["dash"] = dash
 
-        fig.add_trace(
-            go.Scatter(
-                x=chart_data.index,
-                y=chart_data[column],
-                name=column,
-                line=line
-            )
-        )
-
-    if pivots is not None:
-        pp, r1, r2, r3, s1, s2, s3 = pivots
-        chart_data = mark_pivot_reversal_candles(
-            chart_data,
-            [pp, r1, r2, r3, s1, s2, s3],
-            pivot_distance_pct=0.0005
-        )
-        chart_data = mark_gaussian_reversal_candles(
-            chart_data,
-            distance_pct=0.0002
-        )
-
-        for pattern_column, color in [
-            ("PIVOT_REVERSAL", "yellow"),
-            ("GAUSSIAN_REVERSAL", "deeppink"),
-        ]:
-            pattern_data = chart_data[chart_data[pattern_column]]
-            if not pattern_data.empty:
-                fig.add_trace(
-                    go.Candlestick(
-                        x=pattern_data.index,
-                        open=pattern_data["Open"],
-                        high=pattern_data["High"],
-                        low=pattern_data["Low"],
-                        close=pattern_data["Close"],
-                        increasing=dict(
-                            line=dict(color=color, width=3),
-                            fillcolor=color
-                        ),
-                        decreasing=dict(
-                            line=dict(color=color, width=3),
-                            fillcolor=color
-                        ),
-                        showlegend=False
-                    )
-                )
-
-        pivot_levels_to_show = [
-            (pp, "PP"),
-            (r1, "R1"),
-            (r2, "R2"),
-            (r3, "R3"),
-            (s1, "S1"),
-            (s2, "S2"),
-            (s3, "S3")
-        ]
-    else:
-        pivot_levels_to_show = []
-
-    chart_high = chart_data["High"].max()
-    chart_low = chart_data["Low"].min()
-    buffer = (chart_high - chart_low) * 0.10
-    if buffer == 0:
-        buffer = abs(chart_high) * 0.001
-
-    pivot_colors = {
-        "PP": "yellow",
-        "R1": "red",
-        "R2": "darkred",
-        "R3": "darkred",
-        "S1": "green",
-        "S2": "darkgreen",
-        "S3": "darkgreen"
-    }
-
-    for level, name in pivot_levels_to_show:
-        if chart_low - buffer <= level <= chart_high + buffer:
-            fig.add_hline(
-                y=level,
-                line_color=pivot_colors[name],
-                opacity=0.8,
-                annotation_text=name,
-                annotation_position="right"
-            )
-
-    buy_data = chart_data[chart_data["BUY"]]
-    sell_data = chart_data[chart_data["SELL"]]
-    fig.add_trace(
-        go.Scatter(
-            x=buy_data.index,
-            y=buy_data["Low"] * 0.999,
-            mode="markers",
-            marker=dict(color="green", size=16, symbol="triangle-up")
-        )
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=sell_data.index,
-            y=sell_data["High"] * 1.001,
-            mode="markers",
-            marker=dict(color="red", size=16, symbol="triangle-down")
-        )
-    )
-
-    initial_bars = 60
-    start_x = (
-        chart_data.index[-initial_bars]
-        if len(chart_data) > initial_bars
-        else chart_data.index[0]
-    )
-    end_x = chart_data.index[-1] + pd.Timedelta(minutes=10)
-
-    fig.update_layout(
-        showlegend=False,
-        height=750,
-        bargap=0,
-        margin=dict(l=2, r=2, t=1, b=5),
-        xaxis_rangeslider_visible=True
-    )
-    fig.update_xaxes(range=[start_x, end_x])
-    fig.update_yaxes(range=[chart_low - buffer, chart_high + buffer])
-
-    return fig
-
-
-if not show_one_minute_chart:
+if not show_one_minute_chart or any(
+    event["timeframe"] == "3M" for event in signal_events
+):
     nifty_3m_fig = build_three_minute_chart(
         nifty_3m,
         nifty_full
     )
+else:
+    nifty_3m_fig = None
+
+if not show_one_minute_chart:
     if nifty_3m_fig is None:
         nifty_chart_slot.info(
             "No NIFTY 3-minute data is available for this date."
@@ -2838,6 +1985,17 @@ else:
     )
 
 with nifty_5m_chart_slot.container():
+    if st.button("📨 Test Telegram with latest NIFTY chart"):
+        test_error = send_telegram_chart(
+            nifty_fig,
+            "Telegram test: latest NIFTY 5-minute chart",
+            f"manual-test:{uuid.uuid4().hex}",
+        )
+        if test_error:
+            st.error(test_error)
+        else:
+            st.success("Latest NIFTY chart sent to Telegram.")
+
     st.markdown("""
     <h2 style="
         margin-bottom:-10px;

@@ -6,6 +6,26 @@ DATA_FOLDER = "Stock_Market_Data"
 
 os.makedirs(DATA_FOLDER, exist_ok=True)
 
+
+def normalize_datetime_column(df):
+    df = df.copy()
+    datetime_column = "Datetime" if "Datetime" in df.columns else "Date"
+    if datetime_column not in df.columns:
+        return df
+
+    parsed = pd.to_datetime(df[datetime_column], errors="coerce")
+    if isinstance(parsed.dtype, pd.DatetimeTZDtype):
+        parsed = parsed.dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
+    else:
+        parsed = parsed.dt.tz_localize(None)
+
+    df[datetime_column] = parsed
+    df.rename(columns={datetime_column: "Datetime"}, inplace=True)
+    df.drop_duplicates(subset=["Datetime"], keep="last", inplace=True)
+    df.sort_values("Datetime", inplace=True)
+    return df
+
+
 SYMBOLS = [
     "^NSEI",
     "^NSEBANK",
@@ -86,6 +106,7 @@ def update_all_1m_data():
                 df.columns = [col[0] for col in df.columns]
 
             df = df.reset_index()
+            df = normalize_datetime_column(df)
 
             csv_name = (
                 symbol
@@ -100,31 +121,9 @@ def update_all_1m_data():
 
             if os.path.exists(csv_path):
 
-                old_df = pd.read_csv(csv_path)
-
-                old_df["Datetime"] = pd.to_datetime(
-                    old_df["Datetime"]
-                )
-
-                df["Datetime"] = pd.to_datetime(
-                    df["Datetime"]
-                )
-
-                df = pd.concat(
-                    [old_df, df],
-                    ignore_index=True
-                )
-
-                df.drop_duplicates(
-                    subset=["Datetime"],
-                    keep="last",
-                    inplace=True
-                )
-
-                df.sort_values(
-                    "Datetime",
-                    inplace=True
-                )
+                old_df = normalize_datetime_column(pd.read_csv(csv_path))
+                df = pd.concat([old_df, df], ignore_index=True)
+                df = normalize_datetime_column(df)
 
             df.to_csv(
                 csv_path,

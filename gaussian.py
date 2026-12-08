@@ -1,8 +1,4 @@
 import pandas as pd
-import numpy as np
-
-def smma(series, length):
-    return series.ewm(span=length, adjust=False).mean()
 
 def calculate_gaussian(df, period=20):
 
@@ -17,7 +13,7 @@ def calculate_gaussian(df, period=20):
 
     gma = pd.Series(index=df.index, dtype=float)
 
-    for date, idx in df.groupby(trade_date).groups.items():
+    for _, idx in df.groupby(trade_date).groups.items():
 
         day_src = src.loc[idx]
 
