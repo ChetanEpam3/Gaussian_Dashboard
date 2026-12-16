@@ -1,4 +1,5 @@
 import json
+import importlib
 import logging
 import os
 import sqlite3
@@ -12,6 +13,10 @@ from streamlit.errors import StreamlitSecretNotFoundError
 #import pandas_ta as ta
 from streamlit_autorefresh import st_autorefresh
 from scanner import load_indices
+import gaussian as gaussian_module
+# Cloud app updates can rerun this script while keeping local modules cached.
+if not hasattr(gaussian_module, "mark_signal_skip_candidates"):
+    gaussian_module = importlib.reload(gaussian_module)
 from gaussian import gaussian_channel
 from gaussian import (
     add_confirmed_signals,
