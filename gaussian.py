@@ -240,6 +240,229 @@ def apply_pivot_filter(
 
     return df
 
+
+def mark_signal_skip_candidates(
+    df,
+    all_pivots,
+    interval_minutes,
+    pivot_distance_pct=0.001,
+    lookback_candles=6,
+):
+    """Mark signals that would be skipped, without changing signal generation."""
+    df["PREVIEW_BUY"] = False
+    df["PREVIEW_SELL"] = False
+    df["PIVOT_PREVIEW_BUY"] = False
+    df["PIVOT_PREVIEW_SELL"] = False
+    df["EMA66_PREVIEW_BUY"] = False
+    df["EMA66_PREVIEW_SELL"] = False
+    df["CONFIRMED_BUY"] = False
+    df["CONFIRMED_SELL"] = False
+    if interval_minutes not in (1, 3):
+        return df
+
+    original_signals = {
+        "BUY": df["BUY"].copy(),
+        "SELL": df["SELL"].copy(),
+    }
+    pivot_levels = [] if all_pivots is None else [float(level) for level in all_pivots]
+    latest_signal = {"BUY": None, "SELL": None}
+    pending_ema66_signals = {"BUY": [], "SELL": []}
+    current_date = None
+    final_candle_start = 15 * 60 + 30 - 4 * interval_minutes
+
+    for position, timestamp in enumerate(df.index):
+        if timestamp.date() != current_date:
+            current_date = timestamp.date()
+            latest_signal = {"BUY": None, "SELL": None}
+            pending_ema66_signals = {"BUY": [], "SELL": []}
+
+        close = float(df["Close"].iloc[position])
+        candle_open = float(df["Open"].iloc[position])
+        candle_high = float(df["High"].iloc[position])
+        candle_low = float(df["Low"].iloc[position])
+        body_low = min(candle_open, close)
+        body_high = max(candle_open, close)
+        pivot_in_candle_body = any(
+            body_low <= level <= body_high for level in pivot_levels
+        )
+        promoted_directions = set()
+        if (
+            interval_minutes == 3
+            and "EMA66" in df.columns
+            and position > 0
+            and df.index[position - 1].date() == timestamp.date()
+        ):
+            previous_close = float(df["Close"].iloc[position - 1])
+            previous_ema66 = df["EMA66"].iloc[position - 1]
+            current_ema66 = df["EMA66"].iloc[position]
+            if pd.notna(previous_ema66) and pd.notna(current_ema66):
+                for direction in ("BUY", "SELL"):
+                    pending = pending_ema66_signals[direction]
+                    pending[:] = [
+                        candidate_position
+                        for candidate_position in pending
+                        if position - candidate_position <= 5
+                    ]
+                    crossed_ema66 = (
+                        previous_close < previous_ema66 and close > current_ema66
+                        if direction == "BUY"
+                        else previous_close > previous_ema66 and close < current_ema66
+                    )
+                    if pending and crossed_ema66:
+                        promoted_directions.add(direction)
+                        pending.clear()
+                        df.iat[
+                            position,
+                            df.columns.get_loc(direction),
+                        ] = True
+                        df.iat[
+                            position,
+                            df.columns.get_loc(f"PREVIEW_{direction}"),
+                        ] = False
+                        df.iat[
+                            position,
+                            df.columns.get_loc(f"EMA66_PREVIEW_{direction}"),
+                        ] = False
+                        df.iat[
+                            position,
+                            df.columns.get_loc(f"PIVOT_PREVIEW_{direction}"),
+                        ] = False
+
+        minute_of_day = timestamp.hour * 60 + timestamp.minute
+        is_final_candle = (
+            final_candle_start <= minute_of_day < 15 * 60 + 30
+        )
+
+        for direction in ("BUY", "SELL"):
+            is_signal = (
+                bool(original_signals[direction].iloc[position])
+                or direction in promoted_directions
+            )
+            if not is_signal:
+                continue
+
+            if direction == "BUY" and not pivot_in_candle_body:
+                pivot_candidates = [
+                    level for level in pivot_levels if level > candle_high
+                ]
+                pivot_level = min(pivot_candidates) if pivot_candidates else None
+                near_pivot = (
+                    pivot_level is not None
+                    and candle_high != 0
+                    and (pivot_level - candle_high) / abs(candle_high)
+                    <= pivot_distance_pct
+                )
+            elif direction == "SELL" and not pivot_in_candle_body:
+                pivot_candidates = [
+                    level for level in pivot_levels if level < candle_low
+                ]
+                pivot_level = max(pivot_candidates) if pivot_candidates else None
+                near_pivot = (
+                    pivot_level is not None
+                    and candle_low != 0
+                    and (candle_low - pivot_level) / abs(candle_low)
+                    <= pivot_distance_pct
+                )
+            else:
+                pivot_level = None
+                near_pivot = False
+
+            ema66_nearby = False
+            if (
+                not pivot_in_candle_body
+                and interval_minutes == 3
+                and "EMA66" in df.columns
+            ):
+                ema66 = df["EMA66"].iloc[position]
+                if pd.notna(ema66):
+                    if direction == "BUY":
+                        ema66_nearby = (
+                            ema66 > candle_high
+                            and candle_high != 0
+                            and (ema66 - candle_high) / abs(candle_high)
+                            <= pivot_distance_pct
+                        )
+                    else:
+                        ema66_nearby = (
+                            ema66 < candle_low
+                            and candle_low != 0
+                            and (candle_low - ema66) / abs(candle_low)
+                            <= pivot_distance_pct
+                        )
+
+            previous = latest_signal[direction]
+            near_previous_signal = (
+                previous is not None
+                and position - previous[0] <= lookback_candles
+                and (
+                    close > previous[1]
+                    if direction == "BUY"
+                    else close < previous[1]
+                )
+            )
+
+            if (
+                not pivot_in_candle_body
+                and (
+                    is_final_candle
+                    or near_pivot
+                    or ema66_nearby
+                    or near_previous_signal
+                )
+            ):
+                df.iat[
+                    position,
+                    df.columns.get_loc(f"PREVIEW_{direction}"),
+                ] = True
+            if ema66_nearby:
+                df.iat[
+                    position,
+                    df.columns.get_loc(f"EMA66_PREVIEW_{direction}"),
+                ] = True
+                pending_ema66_signals[direction].append(position)
+
+            if near_pivot:
+                df.iat[
+                    position,
+                    df.columns.get_loc(f"PIVOT_PREVIEW_{direction}"),
+                ] = True
+                if not is_final_candle:
+                    for next_position in range(
+                        position + 1,
+                        min(position + 4, len(df)),
+                    ):
+                        if df.index[next_position].date() != timestamp.date():
+                            break
+                        if direction == "BUY":
+                            confirmed = (
+                                df["Close"].iloc[next_position] > pivot_level
+                            )
+                        else:
+                            confirmed = (
+                                df["Close"].iloc[next_position] < pivot_level
+                            )
+                        if not confirmed:
+                            continue
+
+                        df.iat[
+                            next_position,
+                            df.columns.get_loc(f"CONFIRMED_{direction}"),
+                        ] = True
+                        df.iat[
+                            next_position,
+                            df.columns.get_loc(direction),
+                        ] = True
+                        df.iat[
+                            next_position,
+                            df.columns.get_loc(f"PREVIEW_{direction}"),
+                        ] = False
+                        break
+
+            latest_signal[direction] = (position, close)
+
+    return df
+
+
 def add_stock_confirmed_signals(
     stock,
     nifty

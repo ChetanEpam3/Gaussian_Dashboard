@@ -16,7 +16,8 @@ from gaussian import gaussian_channel
 from gaussian import (
     add_confirmed_signals,
     add_stock_confirmed_signals,
-    add_5m_breakout_signals
+    add_5m_breakout_signals,
+    mark_signal_skip_candidates,
 )
 from gaussian import apply_pivot_filter
 from candle_patterns import detect_candle_patterns
@@ -96,6 +97,30 @@ def send_windows_notification(message):
         )
     except Exception:
         logger.exception("Unable to send Windows notification")
+
+
+def save_skipped_signal_notification_setting(enabled):
+    database_path = os.getenv(
+        "TELEGRAM_STATE_DB",
+        os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            ".telegram_worker_state.sqlite3",
+        ),
+    )
+    os.makedirs(os.path.dirname(database_path) or ".", exist_ok=True)
+    with closing(sqlite3.connect(database_path, timeout=5)) as connection:
+        with connection:
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS app_settings "
+                "(setting_key TEXT PRIMARY KEY, setting_value TEXT NOT NULL)"
+            )
+            connection.execute(
+                "INSERT INTO app_settings (setting_key, setting_value) "
+                "VALUES ('show_skipped_signal_notifications', ?) "
+                "ON CONFLICT(setting_key) DO UPDATE SET "
+                "setting_value = excluded.setting_value",
+                ("1" if enabled else "0",),
+            )
 
 
 def claim_telegram_signal(signal_key):
@@ -320,8 +345,9 @@ else:
         key="history_refresh"
     )
 
-head1, head2, head3, head4, head5, head6, head7 = st.columns(
-    [3.4, 1.5, 1.2, 2.4, 2, 1, 1.5]
+head1, head2, head3, head4, head5, head6, head7, head8 = st.columns(
+    [3, 1.3, 1, 1.5, 1.8, 1.7, 0.9, 1.3],
+    vertical_alignment="center",
 )
 
 with head1:
@@ -351,10 +377,17 @@ with head3:
     )
 
 with head4:
+    show_skipped_signals = st.checkbox(
+        "Skipped Signals",
+        value=False,
+        key="show_skipped_signals",
+    )
+    save_skipped_signal_notification_setting(show_skipped_signals)
 
+with head5:
     if st.button(
         "📥 Stock Market Data",
-        use_container_width=True
+        use_container_width=False,
     ):
 
         with st.spinner(
@@ -367,7 +400,7 @@ with head4:
             "Database Updated Successfully"
         )
 
-with head5:
+with head6:
 
     selected_stock = st.selectbox(
         "Stock",
@@ -377,7 +410,7 @@ with head5:
     )
 
 
-with head6:
+with head7:
     today = st.checkbox(
         "Today",
         value=st.session_state.today_mode,
@@ -385,7 +418,7 @@ with head6:
     )
     st.session_state.today_mode = today
 
-with head7:
+with head8:
     selected_date = st.date_input(
         "Select Date",
         value=pd.Timestamp.today(),
@@ -765,6 +798,31 @@ current_market_time = pd.Timestamp.now(tz="Asia/Kolkata")
 is_last_minute_5m = current_market_time.minute % 5 == 4 and current_market_time.second >= 30
 is_last_minute_3m = current_market_time.minute % 3 == 2 and current_market_time.second >= 30
 
+
+def pivots_for_day(data, signal_date):
+    daily = data.resample("D").agg(
+        {"High": "max", "Low": "min", "Close": "last"}
+    ).dropna()
+    previous_days = daily[daily.index.date < signal_date]
+    if previous_days.empty:
+        return None
+
+    previous = previous_days.iloc[-1]
+    high = previous["High"]
+    low = previous["Low"]
+    close = previous["Close"]
+    pivot = (high + low + close) / 3
+    return (
+        pivot,
+        2 * pivot - low,
+        2 * pivot - high,
+        pivot + high - low,
+        pivot - (high - low),
+        high + 2 * (pivot - low),
+        low - 2 * (high - pivot),
+    )
+
+
 for symbol, timeframe, allowed, signal_data in (
     ("NIFTY", "5M", is_last_minute_5m, nifty),
     ("BANKNIFTY", "5M", is_last_minute_5m, banknifty),
@@ -774,13 +832,34 @@ for symbol, timeframe, allowed, signal_data in (
     if not allowed or signal_data.empty:
         continue
 
+    if timeframe == "3M":
+        signal_date = signal_data.index[-1].date()
+        signal_data = signal_data[
+            signal_data.index.date == signal_date
+        ].copy()
+        pivot_source = nifty if symbol == "NIFTY" else banknifty
+        signal_data = mark_signal_skip_candidates(
+            signal_data,
+            pivots_for_day(pivot_source, signal_date),
+            interval_minutes=3,
+        )
+
     for direction in ("BUY", "SELL"):
         if bool(signal_data[direction].iloc[-1]):
+            is_skipped_signal = False
+            if timeframe == "3M":
+                is_skipped_signal = bool(
+                    signal_data[f"PREVIEW_{direction}"].iloc[-1]
+                )
+            if is_skipped_signal and not show_skipped_signals:
+                continue
+
             signal = f"{symbol} {timeframe} {direction}"
             signal_events.append({
                 "signal": signal,
                 "timeframe": timeframe,
                 "symbol": symbol,
+                "skipped": is_skipped_signal,
                 "key": f"{signal}:{signal_data.index[-1].isoformat()}",
             })
 
@@ -1692,23 +1771,84 @@ def add_pivot_levels(fig, data, pivots, zero_range_fallback=False):
             )
 
 
-def add_signal_markers(fig, data, show_names=True):
-    buy_data = data[data["BUY"]]
-    sell_data = data[data["SELL"]]
+def add_signal_markers(fig, data, show_names=True, show_skipped_signals=False):
+    preview_buy = data.get("PREVIEW_BUY", pd.Series(False, index=data.index))
+    preview_sell = data.get("PREVIEW_SELL", pd.Series(False, index=data.index))
+    ema66_preview_buy = data.get(
+        "EMA66_PREVIEW_BUY", pd.Series(False, index=data.index)
+    )
+    ema66_preview_sell = data.get(
+        "EMA66_PREVIEW_SELL", pd.Series(False, index=data.index)
+    )
+    confirmed_buy = data.get("CONFIRMED_BUY", pd.Series(False, index=data.index))
+    confirmed_sell = data.get("CONFIRMED_SELL", pd.Series(False, index=data.index))
+    buy_mask = data["BUY"] & ~confirmed_buy
+    sell_mask = data["SELL"] & ~confirmed_sell
+    if not show_skipped_signals:
+        buy_mask &= ~preview_buy
+        sell_mask &= ~preview_sell
+    buy_data = data[buy_mask]
+    sell_data = data[sell_mask]
     fig.add_trace(go.Scatter(
         x=buy_data.index,
         y=buy_data["Low"] * 0.999,
         mode="markers",
-        marker=dict(color="green", size=16, symbol="triangle-up"),
+        marker=dict(
+            color=[
+                "green" if confirmed_buy.loc[index]
+                else "#2196F3" if ema66_preview_buy.loc[index]
+                else "deeppink" if preview_buy.loc[index]
+                else "green"
+                for index in buy_data.index
+            ],
+            size=16,
+            symbol="triangle-up",
+        ),
         name="BUY" if show_names else None,
     ))
     fig.add_trace(go.Scatter(
         x=sell_data.index,
         y=sell_data["High"] * 1.001,
         mode="markers",
-        marker=dict(color="red", size=16, symbol="triangle-down"),
+        marker=dict(
+            color=[
+                "red" if confirmed_sell.loc[index]
+                else "#2196F3" if ema66_preview_sell.loc[index]
+                else "deeppink" if preview_sell.loc[index]
+                else "red"
+                for index in sell_data.index
+            ],
+            size=16,
+            symbol="triangle-down",
+        ),
         name="SELL" if show_names else None,
     ))
+    for direction, confirmed, price_column, symbol, color in (
+        ("BUY", confirmed_buy, "Low", "triangle-up", "#00C853"),
+        ("SELL", confirmed_sell, "High", "triangle-down", "#FF1744"),
+    ):
+        confirmed_data = data[confirmed]
+        if confirmed_data.empty:
+            continue
+        marker_y = (
+            confirmed_data[price_column] * 0.999
+            if direction == "BUY"
+            else confirmed_data[price_column] * 1.001
+        )
+        fig.add_trace(go.Scatter(
+            x=confirmed_data.index,
+            y=marker_y,
+            mode="markers",
+            marker=dict(
+                color=color,
+                size=16,
+                symbol=symbol,
+            ),
+            text=[direction] * len(confirmed_data),
+            textposition="bottom center" if direction == "BUY" else "top center",
+            textfont=dict(color="white", size=12),
+            name=f"Confirmed {direction}",
+        ))
 
 
 def add_reversal_candles(fig, data):
@@ -1769,7 +1909,9 @@ def build_five_minute_chart(data, pivot_source):
 
 def build_intraday_chart(data, pivot_source, show_column_names=False,
                          zero_range_pivot_fallback=False,
-                         line_specs=INTRADAY_LINES):
+                         line_specs=INTRADAY_LINES,
+                         signal_interval_minutes=1,
+                         show_skipped_signals=False):
     chart_data = data.copy()
     fig = go.Figure()
     add_price_candles(fig, chart_data)
@@ -1793,6 +1935,8 @@ def build_intraday_chart(data, pivot_source, show_column_names=False,
             distance_pct=0.0002,
         )
         add_reversal_candles(fig, chart_data)
+    else:
+        pivot_values = []
 
     add_pivot_levels(
         fig,
@@ -1800,7 +1944,17 @@ def build_intraday_chart(data, pivot_source, show_column_names=False,
         pivots,
         zero_range_fallback=zero_range_pivot_fallback,
     )
-    add_signal_markers(fig, chart_data, show_names=False)
+    chart_data = mark_signal_skip_candidates(
+        chart_data,
+        pivot_values,
+        interval_minutes=signal_interval_minutes,
+    )
+    add_signal_markers(
+        fig,
+        chart_data,
+        show_names=False,
+        show_skipped_signals=show_skipped_signals,
+    )
 
     chart_high = chart_data["High"].max()
     chart_low = chart_data["Low"].min()
@@ -1904,7 +2058,11 @@ with col3:
     else:
         nifty_1m = filter_day_data(nifty_1m, selected_date)
 
-    nifty_1m_fig = build_intraday_chart(nifty_1m, nifty_full)
+    nifty_1m_fig = build_intraday_chart(
+        nifty_1m,
+        nifty_full,
+        show_skipped_signals=show_skipped_signals,
+    )
 
 with col4:
     if (
@@ -1929,6 +2087,7 @@ with col4:
     bank_1m_fig = build_intraday_chart(
         banknifty_1m,
         bank_1m_pivot_source,
+        show_skipped_signals=show_skipped_signals,
     )
 
 def build_three_minute_chart(data, pivot_source):
@@ -1947,6 +2106,8 @@ def build_three_minute_chart(data, pivot_source):
         show_column_names=True,
         zero_range_pivot_fallback=True,
         line_specs=THREE_MINUTE_LINES,
+        signal_interval_minutes=3,
+        show_skipped_signals=show_skipped_signals,
     )
 
 

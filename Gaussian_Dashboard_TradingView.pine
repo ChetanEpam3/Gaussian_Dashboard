@@ -54,6 +54,7 @@ bool showFiveMinuteBands = input.bool(true, "Show 5-minute bands on lower timefr
 bool showMovingAverages = input.bool(true, "Show moving averages")
 bool showPreviousDayPivots = input.bool(true, "Show previous-day pivot levels")
 bool showSignals = input.bool(true, "Show buy / sell markers")
+bool showSkippedSignals = input.bool(false, "Show skipped signal previews")
 bool showReversalHighlights = input.bool(true, "Highlight pivot / Gaussian reversal candles")
 bool showDashboardCandleColors = input.bool(true, "Use dashboard up/down candle colors")
 bool showExitMarkers = input.bool(false, "Show opposite-signal exit markers")
@@ -156,6 +157,7 @@ var int[] pendingSellAges = array.new_int()
 bool pivotFilterOnThisChart = usePivotFilter and timeframe.isminutes and timeframe.multiplier == 5
 bool buySignal = baseBuy
 bool sellSignal = baseSell
+bool previewTimeframe = timeframe.isminutes and (timeframe.multiplier == 1 or timeframe.multiplier == 3)
 
 if pivotFilterOnThisChart
     buySignal := false
@@ -203,10 +205,128 @@ if pivotFilterOnThisChart
             array.push(pendingSellLevels, nextSupport)
             array.push(pendingSellAges, 0)
 
+int barsSincePriorBuy = ta.barssince(baseBuy[1]) + 1
+int barsSincePriorSell = ta.barssince(baseSell[1]) + 1
+float priorBuyClose = ta.valuewhen(baseBuy[1], close[1], 0)
+float priorSellClose = ta.valuewhen(baseSell[1], close[1], 0)
+int priorBuyDay = ta.valuewhen(baseBuy[1], time("D")[1], 0)
+int priorSellDay = ta.valuewhen(baseSell[1], time("D")[1], 0)
+float previewBuyPivot = f_nearestAbove(high, pivotPoint, resistance1, resistance2, resistance3, support1, support2, support3)
+float previewSellPivot = f_nearestBelow(low, pivotPoint, resistance1, resistance2, resistance3, support1, support2, support3)
+bool pivotInsideBody = f_betweenAny(math.min(open, close), math.max(open, close), pivotPoint, resistance1, resistance2, resistance3, support1, support2, support3)
+bool buyNearPivot = not pivotInsideBody and not na(previewBuyPivot) and (previewBuyPivot - high) / math.abs(high) <= pivotDistancePct
+bool sellNearPivot = not pivotInsideBody and not na(previewSellPivot) and (low - previewSellPivot) / math.abs(low) <= pivotDistancePct
+bool buyNearPriorSignal = not na(barsSincePriorBuy) and barsSincePriorBuy <= 4 and priorBuyDay == time("D") and close > priorBuyClose
+bool sellNearPriorSignal = not na(barsSincePriorSell) and barsSincePriorSell <= 4 and priorSellDay == time("D") and close < priorSellClose
+int minuteOfDay = hour * 60 + minute
+bool finalFourCandles = previewTimeframe and minuteOfDay >= 15 * 60 + 30 - 4 * timeframe.multiplier and minuteOfDay < 15 * 60 + 30
+bool previewBuy = previewTimeframe and buySignal and not pivotInsideBody and (buyNearPivot or buyNearPriorSignal or finalFourCandles)
+bool previewSell = previewTimeframe and sellSignal and not pivotInsideBody and (sellNearPivot or sellNearPriorSignal or finalFourCandles)
+var float[] pendingPreviewBuyPivots = array.new_float()
+var int[] pendingPreviewBuyBars = array.new_int()
+var float[] pendingPreviewSellPivots = array.new_float()
+var int[] pendingPreviewSellBars = array.new_int()
+var int pendingPreviewDay = na
+if na(pendingPreviewDay) or pendingPreviewDay != time("D")
+    array.clear(pendingPreviewBuyPivots)
+    array.clear(pendingPreviewBuyBars)
+    array.clear(pendingPreviewSellPivots)
+    array.clear(pendingPreviewSellBars)
+    pendingPreviewDay := time("D")
+bool confirmedPivotBuy = false
+bool confirmedPivotSell = false
+if previewTimeframe
+    if array.size(pendingPreviewBuyPivots) > 0
+        for i = array.size(pendingPreviewBuyPivots) - 1 to 0
+            int age = bar_index - array.get(pendingPreviewBuyBars, i)
+            float level = array.get(pendingPreviewBuyPivots, i)
+            if age > 3
+                array.remove(pendingPreviewBuyPivots, i)
+                array.remove(pendingPreviewBuyBars, i)
+            else if age >= 1 and close > level
+                confirmedPivotBuy := true
+                array.remove(pendingPreviewBuyPivots, i)
+                array.remove(pendingPreviewBuyBars, i)
+    if array.size(pendingPreviewSellPivots) > 0
+        for i = array.size(pendingPreviewSellPivots) - 1 to 0
+            int age = bar_index - array.get(pendingPreviewSellBars, i)
+            float level = array.get(pendingPreviewSellPivots, i)
+            if age > 3
+                array.remove(pendingPreviewSellPivots, i)
+                array.remove(pendingPreviewSellBars, i)
+            else if age >= 1 and close < level
+                confirmedPivotSell := true
+                array.remove(pendingPreviewSellPivots, i)
+                array.remove(pendingPreviewSellBars, i)
+    if buySignal and buyNearPivot and not finalFourCandles
+        array.push(pendingPreviewBuyPivots, previewBuyPivot)
+        array.push(pendingPreviewBuyBars, bar_index)
+    if sellSignal and sellNearPivot and not finalFourCandles
+        array.push(pendingPreviewSellPivots, previewSellPivot)
+        array.push(pendingPreviewSellBars, bar_index)
+buySignal := buySignal or confirmedPivotBuy
+sellSignal := sellSignal or confirmedPivotSell
+if confirmedPivotBuy
+    previewBuy := false
+if confirmedPivotSell
+    previewSell := false
+
 int activeFastMaLength = timeframe.isminutes and timeframe.multiplier == 3 ? 15 : maFastLength
 int activeSlowMaLength = timeframe.isminutes and timeframe.multiplier == 3 ? 66 : maSlowLength
 float fastMa = maType == "EMA" ? ta.ema(close, activeFastMaLength) : ta.sma(close, activeFastMaLength)
 float slowMa = maType == "EMA" ? ta.ema(close, activeSlowMaLength) : ta.sma(close, activeSlowMaLength)
+bool ema66PreviewBuy = previewTimeframe and timeframe.multiplier == 3 and buySignal and not pivotInsideBody and not confirmedPivotBuy and slowMa > high and (slowMa - high) / math.abs(high) <= pivotDistancePct
+bool ema66PreviewSell = previewTimeframe and timeframe.multiplier == 3 and sellSignal and not pivotInsideBody and not confirmedPivotSell and slowMa < low and (low - slowMa) / math.abs(low) <= pivotDistancePct
+var int[] pendingEma66BuyBars = array.new_int()
+var int[] pendingEma66SellBars = array.new_int()
+var int pendingEma66Day = na
+if na(pendingEma66Day) or pendingEma66Day != time("D")
+    array.clear(pendingEma66BuyBars)
+    array.clear(pendingEma66SellBars)
+    pendingEma66Day := time("D")
+bool ema66CrossAbove = close[1] < slowMa[1] and close > slowMa
+bool ema66CrossBelow = close[1] > slowMa[1] and close < slowMa
+bool ema66BreakoutBuy = false
+bool ema66BreakoutSell = false
+if previewTimeframe and timeframe.multiplier == 3
+    if array.size(pendingEma66BuyBars) > 0
+        for i = array.size(pendingEma66BuyBars) - 1 to 0
+            int signalBar = array.get(pendingEma66BuyBars, i)
+            int age = bar_index - signalBar
+            if age > 5
+                array.remove(pendingEma66BuyBars, i)
+            else if age >= 1 and ema66CrossAbove
+                ema66BreakoutBuy := true
+                array.remove(pendingEma66BuyBars, i)
+    if array.size(pendingEma66SellBars) > 0
+        for i = array.size(pendingEma66SellBars) - 1 to 0
+            int signalBar = array.get(pendingEma66SellBars, i)
+            int age = bar_index - signalBar
+            if age > 5
+                array.remove(pendingEma66SellBars, i)
+            else if age >= 1 and ema66CrossBelow
+                ema66BreakoutSell := true
+                array.remove(pendingEma66SellBars, i)
+    if ema66PreviewBuy and not ema66BreakoutBuy
+        array.push(pendingEma66BuyBars, bar_index)
+    if ema66PreviewSell and not ema66BreakoutSell
+        array.push(pendingEma66SellBars, bar_index)
+buySignal := buySignal or ema66BreakoutBuy
+sellSignal := sellSignal or ema66BreakoutSell
+if ema66BreakoutBuy
+    previewBuy := false
+    ema66PreviewBuy := false
+if ema66BreakoutSell
+    previewSell := false
+    ema66PreviewSell := false
+if ema66BreakoutBuy and buyNearPivot
+    previewBuy := true
+    array.push(pendingPreviewBuyPivots, previewBuyPivot)
+    array.push(pendingPreviewBuyBars, bar_index)
+if ema66BreakoutSell and sellNearPivot
+    previewSell := true
+    array.push(pendingPreviewSellPivots, previewSellPivot)
+    array.push(pendingPreviewSellBars, bar_index)
 
 float candleBody = math.abs(close - open)
 float candleRange = math.max(high - low, syminfo.mintick)
@@ -313,14 +433,16 @@ plotcandle(showReversalHighlights and not na(reversalColor) ? open : na,
      showReversalHighlights and not na(reversalColor) ? close : na,
      title="Reversal candle highlight", color=reversalColor, wickcolor=reversalColor, bordercolor=reversalColor)
 
-plotshape(showSignals and buySignal, title="BUY", style=shape.triangleup, location=location.belowbar, color=color.green, size=size.small, text="BUY", textcolor=color.white)
-plotshape(showSignals and sellSignal, title="SELL", style=shape.triangledown, location=location.abovebar, color=color.red, size=size.small, text="SELL", textcolor=color.white)
+plotshape(showSignals and buySignal and (showSkippedSignals or not (previewBuy or ema66PreviewBuy) or confirmedPivotBuy), title="BUY", style=shape.triangleup, location=location.belowbar, color=confirmedPivotBuy ? color.green : ema66PreviewBuy ? color.blue : previewBuy ? color.deeppink : color.green, size=size.small, text="BUY", textcolor=color.white)
+plotshape(showSignals and confirmedPivotBuy and not buySignal, title="Confirmed pivot BUY", style=shape.triangleup, location=location.belowbar, color=color.green, size=size.small, text="BUY", textcolor=color.white)
+plotshape(showSignals and sellSignal and (showSkippedSignals or not (previewSell or ema66PreviewSell) or confirmedPivotSell), title="SELL", style=shape.triangledown, location=location.abovebar, color=confirmedPivotSell ? color.red : ema66PreviewSell ? color.blue : previewSell ? color.deeppink : color.red, size=size.small, text="SELL", textcolor=color.white)
+plotshape(showSignals and confirmedPivotSell and not sellSignal, title="Confirmed pivot SELL", style=shape.triangledown, location=location.abovebar, color=color.red, size=size.small, text="SELL", textcolor=color.white)
 plotshape(showExitMarkers and sellSignal, title="Exit long (opposite sell)", style=shape.xcross, location=location.abovebar, color=color.orange, size=size.tiny, text="XL")
 plotshape(showExitMarkers and buySignal, title="Exit short (opposite buy)", style=shape.xcross, location=location.belowbar, color=color.aqua, size=size.tiny, text="XS")
 
 bool notificationTimeframeAllowed = timeframe.isminutes and (timeframe.multiplier == 3 or timeframe.multiplier == 5)
-alertcondition(notificationTimeframeAllowed and buySignal, "Gaussian Dashboard BUY", "Gaussian Dashboard BUY signal")
-alertcondition(notificationTimeframeAllowed and sellSignal, "Gaussian Dashboard SELL", "Gaussian Dashboard SELL signal")
+alertcondition(notificationTimeframeAllowed and (buySignal or confirmedPivotBuy), "Gaussian Dashboard BUY", "Gaussian Dashboard BUY signal")
+alertcondition(notificationTimeframeAllowed and (sellSignal or confirmedPivotSell), "Gaussian Dashboard SELL", "Gaussian Dashboard SELL signal")
 alertcondition(notificationTimeframeAllowed and showExitMarkers and sellSignal, "Exit long (opposite sell)", "Opposite SELL signal: possible long exit")
 alertcondition(notificationTimeframeAllowed and showExitMarkers and buySignal, "Exit short (opposite buy)", "Opposite BUY signal: possible short exit")
 alertcondition(notificationTimeframeAllowed and pivotReversal, "Pivot reversal candle", "Candle pattern near a previous-day pivot")

@@ -11,7 +11,11 @@ import plotly.graph_objects as go
 import requests
 import yfinance as yf
 
-from gaussian import add_confirmed_signals, gaussian_channel
+from gaussian import (
+    add_confirmed_signals,
+    gaussian_channel,
+    mark_signal_skip_candidates,
+)
 
 
 ROOT = Path(__file__).resolve().parent
@@ -60,6 +64,30 @@ def resample_ohlcv(data: pd.DataFrame, interval: str) -> pd.DataFrame:
     )
 
 
+def pivot_levels_for_day(data: pd.DataFrame, signal_date) -> list[float]:
+    daily = data.resample("D").agg(
+        {"High": "max", "Low": "min", "Close": "last"}
+    ).dropna()
+    previous_days = daily[daily.index.date < signal_date]
+    if previous_days.empty:
+        return []
+
+    previous = previous_days.iloc[-1]
+    high = float(previous["High"])
+    low = float(previous["Low"])
+    close = float(previous["Close"])
+    pivot = (high + low + close) / 3
+    return [
+        pivot,
+        2 * pivot - low,
+        2 * pivot - high,
+        pivot + high - low,
+        pivot - (high - low),
+        high + 2 * (pivot - low),
+        low - 2 * (high - pivot),
+    ]
+
+
 def evaluate_signals(
     nifty_5m: pd.DataFrame,
     banknifty_5m: pd.DataFrame,
@@ -80,16 +108,18 @@ def evaluate_signals(
     events: list[dict[str, Any]] = []
 
     frames = (
-        ("5M", is_last_minute_5m, nifty_5m, banknifty_5m),
+        ("5M", is_last_minute_5m, nifty_5m, banknifty_5m, None, None),
         (
             "3M",
             is_last_minute_3m,
             resample_ohlcv(nifty_1m, "3min"),
             resample_ohlcv(banknifty_1m, "3min"),
+            nifty_5m,
+            banknifty_5m,
         ),
     )
 
-    for timeframe, allowed, nifty, banknifty in frames:
+    for timeframe, allowed, nifty, banknifty, nifty_pivots, banknifty_pivots in frames:
         if not allowed or nifty.empty or banknifty.empty:
             continue
 
@@ -97,15 +127,36 @@ def evaluate_signals(
         banknifty = gaussian_channel(banknifty.copy())
         nifty, banknifty = add_confirmed_signals(nifty, banknifty)
 
-        for symbol, data in (("NIFTY", nifty), ("BANKNIFTY", banknifty)):
+        for symbol, data, pivot_source in (
+            ("NIFTY", nifty, nifty_pivots),
+            ("BANKNIFTY", banknifty, banknifty_pivots),
+        ):
+            if timeframe == "3M" and not data.empty:
+                data["EMA66"] = data["Close"].ewm(
+                    span=66,
+                    adjust=False,
+                ).mean()
+                signal_date = data.index[-1].date()
+                data = mark_signal_skip_candidates(
+                    data.copy(),
+                    pivot_levels_for_day(pivot_source, signal_date),
+                    interval_minutes=3,
+                )
+
             for direction in ("BUY", "SELL"):
                 if bool(data[direction].iloc[-1]):
+                    is_skipped_signal = False
+                    if timeframe == "3M":
+                        is_skipped_signal = bool(
+                            data[f"PREVIEW_{direction}"].iloc[-1]
+                        )
                     signal = f"{symbol} {timeframe} {direction}"
                     candle_time = data.index[-1]
                     events.append({
                         "signal": signal,
                         "key": f"{signal}:{candle_time.isoformat()}",
                         "data": data,
+                        "skipped": is_skipped_signal,
                     })
 
     return events
@@ -164,13 +215,31 @@ def make_chart(data: pd.DataFrame, signal: str) -> go.Figure:
         ))
 
     is_buy = signal.endswith("BUY")
+    direction = "BUY" if is_buy else "SELL"
+    is_ema66_preview = bool(
+        data.get(
+            f"EMA66_PREVIEW_{direction}",
+            pd.Series(False, index=data.index),
+        ).iloc[-1]
+    )
+    is_skipped_preview = bool(
+        data.get(
+            f"PREVIEW_{direction}",
+            pd.Series(False, index=data.index),
+        ).iloc[-1]
+    )
     figure.add_trace(go.Scatter(
         x=[chart_data.index[-1]],
         y=[chart_data["Low"].iloc[-1] if is_buy else chart_data["High"].iloc[-1]],
         mode="markers",
         name=signal,
         marker={
-            "color": "#00C853" if is_buy else "#FF1744",
+            "color": (
+                "#2196F3" if is_ema66_preview
+                else "deeppink" if is_skipped_preview
+                else "#00C853" if is_buy
+                else "#FF1744"
+            ),
             "size": 15,
             "symbol": "triangle-up" if is_buy else "triangle-down",
         },
@@ -236,6 +305,23 @@ def signal_was_sent(signal_key: str) -> bool:
         ).fetchone() is not None
 
 
+def skipped_signal_notifications_enabled() -> bool:
+    if not STATE_DB.exists():
+        return False
+    with closing(sqlite3.connect(STATE_DB, timeout=10)) as connection:
+        settings_table = connection.execute(
+            "SELECT 1 FROM sqlite_master "
+            "WHERE type = 'table' AND name = 'app_settings'"
+        ).fetchone()
+        if settings_table is None:
+            return False
+        setting = connection.execute(
+            "SELECT setting_value FROM app_settings "
+            "WHERE setting_key = 'show_skipped_signal_notifications'"
+        ).fetchone()
+    return setting is not None and setting[0] == "1"
+
+
 def mark_signal_sent(signal_key: str) -> None:
     with closing(sqlite3.connect(STATE_DB, timeout=10)) as connection:
         with connection:
@@ -297,7 +383,10 @@ def run_worker() -> None:
             continue
 
         try:
+            allow_skipped_signals = skipped_signal_notifications_enabled()
             for event in fetch_signal_events():
+                if event.get("skipped", False) and not allow_skipped_signals:
+                    continue
                 if signal_was_sent(event["key"]):
                     continue
                 send_signal_image(event)
