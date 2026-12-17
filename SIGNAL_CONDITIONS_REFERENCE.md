@@ -58,6 +58,8 @@ For pivot confirmation, the test is against the **pivot level**, not the origina
 
 ## 4. Display and notifications
 
+Notification scope is limited to **NIFTY signals on 3-minute and 5-minute intervals**. BANKNIFTY remains part of peer confirmation but does not produce desktop or Telegram notifications. Other chart timeframes and individual-stock signals do not produce these notifications.
+
 | Dashboard state | Preview marker on chart | Desktop notification | Telegram notification |
 |---|---|---|---|
 | **Skipped Signals** unchecked (default) | Pink/blue preview markers are hidden; regular signals remain visible. | Preview signals are suppressed. | Preview signals are suppressed. |

@@ -129,7 +129,6 @@ def evaluate_signals(
 
         for symbol, data, pivot_source in (
             ("NIFTY", nifty, nifty_pivots),
-            ("BANKNIFTY", banknifty, banknifty_pivots),
         ):
             if timeframe == "3M" and not data.empty:
                 data["EMA66"] = data["Close"].ewm(

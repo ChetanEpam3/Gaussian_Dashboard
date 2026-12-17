@@ -828,11 +828,9 @@ def pivots_for_day(data, signal_date):
     )
 
 
-for symbol, timeframe, allowed, signal_data in (
-    ("NIFTY", "5M", is_last_minute_5m, nifty),
-    ("BANKNIFTY", "5M", is_last_minute_5m, banknifty),
-    ("NIFTY", "3M", is_last_minute_3m, nifty_3m),
-    ("BANKNIFTY", "3M", is_last_minute_3m, banknifty_3m),
+for timeframe, allowed, signal_data in (
+    ("5M", is_last_minute_5m, nifty),
+    ("3M", is_last_minute_3m, nifty_3m),
 ):
     if not allowed or signal_data.empty:
         continue
@@ -842,10 +840,9 @@ for symbol, timeframe, allowed, signal_data in (
         signal_data = signal_data[
             signal_data.index.date == signal_date
         ].copy()
-        pivot_source = nifty if symbol == "NIFTY" else banknifty
         signal_data = mark_signal_skip_candidates(
             signal_data,
-            pivots_for_day(pivot_source, signal_date),
+            pivots_for_day(nifty, signal_date),
             interval_minutes=3,
         )
 
@@ -859,11 +856,11 @@ for symbol, timeframe, allowed, signal_data in (
             if is_skipped_signal and not show_skipped_signals:
                 continue
 
-            signal = f"{symbol} {timeframe} {direction}"
+            signal = f"NIFTY {timeframe} {direction}"
             signal_events.append({
                 "signal": signal,
                 "timeframe": timeframe,
-                "symbol": symbol,
+                "symbol": "NIFTY",
                 "skipped": is_skipped_signal,
                 "key": f"{signal}:{signal_data.index[-1].isoformat()}",
             })
